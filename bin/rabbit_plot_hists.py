@@ -155,6 +155,7 @@ def parseArgs():
     )
     parser.add_argument(
         "infile",
+        nargs="+",
         type=str,
         help="hdf5 file from rabbit or root file from combinetf",
     )
@@ -408,7 +409,7 @@ def make_plot(
                     np.sum(h.project(*axes_names).values()),
                     np.sum(h.project(*axes_names).variances()) ** 0.5,
                 )
-                for k, h in zip([args.dataName, "Inclusive"], [h_data, h_inclusive])
+                for k, h in zip([args.dataName, "Inclusive"], [h_data[0], h_inclusive[0]])
                 if h is not None
             ],
             columns=["Process", "Yield", "Uncertainty"],
@@ -418,7 +419,7 @@ def make_plot(
     histtype_data = "errorbar"
     histtype_mc = "fill" if not args.unfoldedXsec else "errorbar"
 
-    if len(h_inclusive.axes) > 1:
+    if len(h_inclusive[0].axes) > 1:
         if args.invertAxes:
             logger.info("invert eta order")
             axes_names = axes_names[::-1]
@@ -428,7 +429,7 @@ def make_plot(
         if (
             h_data is not None
             and binwnorm is not None
-            and h_data.storage_type != hist.storage.Weight
+            and h_data[0].storage_type != hist.storage.Weight
         ):
             # need hist with variances to handle bin width normaliztion
             h_data_tmp = hist.Hist(
@@ -439,9 +440,9 @@ def make_plot(
             h_data = h_data_tmp
 
         if h_data is not None:
-            h_data = hh.unrolledHist(h_data, binwnorm=binwnorm, obs=axes_names)
+            h_data = [hh.unrolledHist(h, binwnorm=binwnorm, obs=axes_names) for h in h_data]
 
-        h_inclusive = hh.unrolledHist(h_inclusive, binwnorm=binwnorm, obs=axes_names)
+        h_inclusive = [hh.unrolledHist(h, binwnorm=binwnorm, obs=axes_names) for h in h_inclusive]
         h_stack = [
             hh.unrolledHist(h, binwnorm=binwnorm, obs=axes_names) for h in h_stack
         ]
@@ -475,7 +476,7 @@ def make_plot(
             rlabel = f"${rlabel} Pred.$"
 
         fig, ax1, ratio_axes = plot_tools.figureWithRatio(
-            h_inclusive,
+            h_inclusive[0],
             xlabel,
             ylabel,
             args.ylim,
@@ -561,19 +562,21 @@ def make_plot(
                 flow="none",
             )
 
+    color = ["black", "red"]
     if data:
-        hep.histplot(
-            h_data,
-            yerr=True if counts else h_data.variances() ** 0.5,
-            histtype=histtype_data,
-            color="black",
-            label=args.dataName,
-            binwnorm=binwnorm,
-            ax=ax1,
-            alpha=1.0,
-            zorder=2,
-            flow="none",
-        )
+        for i, h in enumerate(h_data):
+            hep.histplot(
+                h,
+                yerr=True if counts else h.variances() ** 0.5,
+                histtype=histtype_data,
+                color=color[i],
+                label=args.dataName,
+                binwnorm=binwnorm,
+                ax=ax1,
+                alpha=1.0,
+                zorder=2,
+                flow="none",
+            )
 
         if h_data_stat is not None:
             var_stat = h_data_stat.values() ** 2
@@ -593,26 +596,27 @@ def make_plot(
                 flow="none",
             )
     if args.unfoldedXsec or len(h_stack) == 0:
-        hep.histplot(
-            h_inclusive,
-            yerr=False,
-            histtype="step",
-            color="black",
-            label="Prefit model" if args.unfoldedXsec else "Prediction",
-            binwnorm=binwnorm,
-            ax=ax1,
-            alpha=1.0,
-            zorder=2,
-            flow="none",
-        )
+        for i, h in enumerate(h_inclusive):
+            hep.histplot(
+                h,
+                yerr=False,
+                histtype="step",
+                color=color[i],
+                label="Prefit model" if args.unfoldedXsec else "Prediction",
+                binwnorm=binwnorm,
+                ax=ax1,
+                alpha=1.0,
+                zorder=2,
+                flow="none",
+            )
 
     if args.ylim is None and binwnorm is None:
-        max_y = np.max(h_inclusive.values() + h_inclusive.variances() ** 0.5)
-        min_y = np.min(h_inclusive.values() - h_inclusive.variances() ** 0.5)
+        max_y = np.max(h_inclusive[0].values() + h_inclusive[0].variances() ** 0.5)
+        min_y = np.min(h_inclusive[0].values() - h_inclusive[0].variances() ** 0.5)
 
         if h_data is not None:
-            max_y = max(max_y, np.max(h_data.values() + h_data.variances() ** 0.5))
-            min_y = min(min_y, np.min(h_data.values() - h_data.variances() ** 0.5))
+            max_y = max(max_y, np.max(h_data[0].values() + h_data[0].variances() ** 0.5))
+            min_y = min(min_y, np.min(h_data[0].values() - h_data[0].variances() ** 0.5))
 
         range_y = max_y - min_y
 
@@ -664,26 +668,46 @@ def make_plot(
         extra_handles = []
         extra_labels = []
         if diff:
-            h1 = hh.addHists(h_inclusive, h_inclusive, scale2=-1)
-            h2 = hh.addHists(h_data, h_inclusive, scale2=-1)
+            if len(h_data)==2:
+                h1 = hh.addHists(h_inclusive[0], h_inclusive[1], scale2=-1)
+                h2 = hh.addHists(h_data[0], h_data[1], scale2=-1)            
+            else:
+                h1 = hh.addHists(h_inclusive, h_inclusive, scale2=-1)
+                h2 = hh.addHists(h_data, h_inclusive, scale2=-1)
             if h_data_stat is not None:
                 h2_stat = hh.divideHists(
                     h_data_stat, h_inclusive, cutoff=0.01, rel_unc=True
                 )
         else:
-            h1 = hh.divideHists(
-                h_inclusive,
-                h_inclusive,
-                cutoff=1e-8,
-                rel_unc=True,
-                flow=False,
-                by_ax_name=False,
-            )
-            h2 = hh.divideHists(h_data, h_inclusive, cutoff=0.01, rel_unc=True)
-            if h_data_stat is not None:
-                h2_stat = hh.divideHists(
-                    h_data_stat, h_inclusive, cutoff=0.01, rel_unc=True
+            if len(h_data)==2:
+
+                h1 = hh.divideHists(
+                    h_inclusive[0],
+                    h_inclusive[1],
+                    cutoff=1e-8,
+                    rel_unc=True,
+                    flow=False,
+                    by_ax_name=False,
                 )
+                h2 = hh.divideHists(h_data[0], h_data[1], cutoff=0.01, rel_unc=True)
+                if h_data_stat is not None:
+                    h2_stat = hh.divideHists(
+                        h_data_stat, h_inclusive, cutoff=0.01, rel_unc=True
+                    )
+            else:
+                h1 = hh.divideHists(
+                    h_inclusive[0],
+                    h_inclusive[0],
+                    cutoff=1e-8,
+                    rel_unc=True,
+                    flow=False,
+                    by_ax_name=False,
+                )
+                h2 = hh.divideHists(h_data[0], h_inclusive[0], cutoff=0.01, rel_unc=True)
+                if h_data_stat is not None:
+                    h2_stat = hh.divideHists(
+                        h_data_stat, h_inclusive, cutoff=0.01, rel_unc=True
+                    )    
 
         hep.histplot(
             h1,
@@ -719,18 +743,18 @@ def make_plot(
                 )
 
         # for uncertaity bands
-        edges = h_inclusive.axes[0].edges
+        edges = h_inclusive[0].axes[0].edges
 
         # need to divide by bin width
         binwidth = edges[1:] - edges[:-1] if binwnorm else 1.0
-        if h_inclusive.storage_type != hist.storage.Weight:
+        if h_inclusive[0].storage_type != hist.storage.Weight:
             raise ValueError(
                 f"Did not find uncertainties in {fittype} hist. Make sure you run rabbit_fit with --computeHistErrors!"
             )
 
         if not args.noUncertainty:
-            nom = h_inclusive.values() / binwidth
-            std = np.sqrt(h_inclusive.variances()) / binwidth
+            nom = h_inclusive[0].values() / binwidth
+            std = np.sqrt(h_inclusive[0].variances()) / binwidth
 
             hatchstyle = None
             facecolor = "silver"
@@ -935,7 +959,7 @@ def make_plot(
 
 
 def make_plots(
-    result,
+    results,
     outdir,
     config,
     procs=None,
@@ -955,12 +979,14 @@ def make_plots(
 
     hist_data_stat = None
 
+    result = results[0]
+
     if args.unfoldedXsec:
-        hist_data = result[f"hist_{fittype}_inclusive"].get()
+        hist_data = [result[f"hist_{fittype}_inclusive"].get() for result in results]
         name_impacts = f"hist_global_impacts_grouped_{fittype}_inclusive"
         if name_impacts in result.keys():
             hist_data_stat = result[name_impacts].get()[{"impacts": "stat"}]
-        hist_inclusive = result[f"hist_prefit_inclusive"].get()
+        hist_inclusive = [result[f"hist_prefit_inclusive"].get() for result in results]
         hist_stack = []
     else:
         if f"hist_{args.dataHist}" in result.keys():
@@ -975,7 +1001,7 @@ def make_plots(
         else:
             hist_stack = []
 
-    axes = [a for a in hist_inclusive.axes]
+    axes = [a for a in hist_inclusive[0].axes]
 
     # vary poi by postfit uncertainty
     if varNames is not None:
@@ -1014,8 +1040,8 @@ def make_plots(
         else:
             to_xsc = lambda h: h
 
-        hist_data = to_xsc(hist_data)
-        hist_inclusive = to_xsc(hist_inclusive)
+        hist_data = [to_xsc(h) for h in hist_data]
+        hist_inclusive = [to_xsc(h) for h in hist_inclusive]
         hist_stack = [to_xsc(h) for h in hist_stack]
         if hist_data_stat is not None:
             hist_data_stat = to_xsc(hist_data_stat)
@@ -1202,7 +1228,10 @@ def main():
     fittype = "prefit" if args.prefit else "postfit"
 
     # load .hdf5 file first, must exist in combinetf and rabbit
-    fitresult, meta = rabbit.io_tools.get_fitresult(args.infile, args.result, meta=True)
+    fitresults = []
+    for infile in args.infile:
+        fitresult, meta = rabbit.io_tools.get_fitresult(infile, args.result, meta=True)
+        fitresults.append(fitresult)
 
     plt.rcParams["font.size"] = plt.rcParams["font.size"] * args.scaleTextSize
 
@@ -1234,7 +1263,7 @@ def main():
         varColors=varColors,
     )
 
-    results = fitresult["physics_models"]
+    results = fitresults[0]["physics_models"]
     for margs in args.physicsModel:
         if margs == []:
             instance_keys = results.keys()
@@ -1299,6 +1328,8 @@ def main():
                 )
 
                 opts["counts"] = counts
+
+                result = [r["physics_models"][instance_key]["channels"][channel] for r in fitresults]
 
                 make_plots(
                     result,

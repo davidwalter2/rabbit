@@ -39,6 +39,9 @@ def parseArgs():
         "--noStack", action="store_true", help="Don't plot the individual processes"
     )
     parser.add_argument(
+        "--inclusive", action="store_true", help="Plot inclusive prediction only instead of split by processes"
+    )
+    parser.add_argument(
         "--processes", type=str, nargs="*", default=[], help="Select processes"
     )
     parser.add_argument(
@@ -413,6 +416,19 @@ def make_plot(
                 zorder=1,
                 flow="none",
             )
+        elif args.inclusive:
+            hep.histplot(
+                hh.sumHists(h_stack),
+                xerr=False,
+                yerr=False,
+                histtype="step",
+                color="black",
+                label="Prediction",
+                binwnorm=binwnorm,
+                ax=ax1,
+                zorder=1,
+                flow="none",
+            )            
         else:
             hep.histplot(
                 h_stack,
