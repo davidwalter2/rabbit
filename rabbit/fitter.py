@@ -582,6 +582,8 @@ class Fitter:
                 ),
             )
             impacts_grouped_syst = tf.transpose(impacts_grouped_syst)
+            import pdb
+            pdb.set_trace()
             impacts_grouped = tf.concat([impacts_grouped_syst, impacts_grouped], axis=1)
 
         return impacts, impacts_grouped
