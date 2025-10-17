@@ -280,6 +280,9 @@ def make_plot(
     selection=None,
     config={},
 ):
+    if len(h_impacts.axes) == 1:
+        return
+    
     axes_names = [a.name for a in axes]
 
     if args.ylabel is not None:
@@ -304,32 +307,42 @@ def make_plot(
 
     translate_label = getattr(config, "systematics_labels", {})
     grouping = getattr(config, "nuisance_grouping", {}).get(args.grouping, None)
+
+    ncol = len(grouping) if grouping is not None else len(uncertainties)
+    cmap = plt.get_cmap("tab10" if ncol <= 10 else "tab20")
+
+    i = 0
     for (
         u,
-        c,
         l,
-    ) in zip(uncertainties, colors, labels):
+    ) in zip(uncertainties, labels):
 
         if grouping is not None and l not in grouping:
             continue
 
+        i += 1
+
         h_impact = h_impacts[{"impacts": u}]
-        if len(axes) > 1:
-            # unrolled ND histograms
-            h_impact = hh.unrolledHist(h_impact, obs=[a.name for a in axes])
 
         if len(h_impacts.axes) == 1:
             h_impact = hist.Hist(
                 hist.axis.Integer(0, 1, name="yield", overflow=False, underflow=False),
                 data=h_impact.value,
             )
+        elif u == "binByBinStat":
+            h_impact.values(flow=True)[...] = (h_impacts[{"impacts": "binByBinStatW"}].values(flow=True)**2 + h_impacts[{"impacts": "binByBinStatZ"}].values(flow=True)**2 + h_impact.values(flow=True)**2)**0.5
+
+        if len(axes) > 1:
+            # unrolled ND histograms
+            h_impact = hh.unrolledHist(h_impact, obs=[a.name for a in axes])
+
 
         hep.histplot(
             h_impact,
             xerr=False,
             yerr=False,
             histtype="step",
-            color=c,
+            color=cmap(i % cmap.N),
             label=translate_label.get(l, l),
             density=False,
             ax=ax1,
@@ -446,6 +459,13 @@ def make_plots(
     if args.flterUncertainties is not None:
         uncertainties = [p for p in uncertainties if p in args.flterUncertainties]
     cmap = plt.get_cmap("tab10" if len(uncertainties) <= 10 else "tab20")
+
+    grouping = getattr(config, "nuisance_grouping", {}).get(args.grouping, None)
+    # if grouping is not None:
+    #     ncol = len(grouping)
+    # else:
+    #     ncol = len(uncertainties)
+
     colors = [cmap(i % cmap.N) for i in range(len(uncertainties))]
     labels = uncertainties[:]
 

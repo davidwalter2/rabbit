@@ -168,12 +168,12 @@ class Channelmodel(PhysicsModel):
         channel_info = indata.channel_info[channel]
 
         self.channel_info = {
-            channel: {
-                "axes": self.term.channel_axes,
-                "flow": channel_info.get("flow", False),
-                "processes": processes if len(processes) else indata.procs,
-            }
+            channel: {**channel_info}
         }
+        self.channel_info[channel].update({
+            "axes": self.term.channel_axes,
+            "processes": processes if len(processes) else indata.procs,
+        })
 
         self.has_data = not channel_info.get("masked", False)
 
