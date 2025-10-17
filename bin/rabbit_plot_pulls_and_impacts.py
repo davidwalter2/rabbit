@@ -463,6 +463,7 @@ def readFitInfoFromFile(
     normalize=False,
     scale=1,
     diff_pulls=True,
+    do_pulls=True,
 ):
     if poi is not None:
         out = io_tools.read_impacts_poi(
@@ -538,7 +539,7 @@ def readFitInfoFromFile(
             df["impact_up"] = impacts
             df["absimpact"] = np.abs(impacts)
 
-    if not group:
+    if not group and do_pulls:
         if apply_mask:
             pulls = pulls[mask]
             constraints = constraints[mask]
@@ -1001,6 +1002,7 @@ def load_dataframe_parms(
             normalize=normalize,
             scale=args.scaleImpacts,
             diff_pulls=not args.pullsNoDiff,
+            do_pulls=not args.noPulls,
         )
     elif group:
         df = readFitInfoFromFile(
@@ -1014,6 +1016,7 @@ def load_dataframe_parms(
             normalize=normalize,
             grouping=grouping,
             scale=args.scaleImpacts,
+            do_pulls=not args.noPulls,
         )
 
     if fitresult_ref:
@@ -1029,8 +1032,28 @@ def load_dataframe_parms(
             grouping=grouping,
             scale=args.scaleImpacts,
             diff_pulls=not args.pullsNoDiff,
+            do_pulls=not args.noPulls,
         )
         df = df.merge(df_ref, how="outer", on="label", suffixes=("", "_ref"))
+
+        if group and impact_type == "global":
+            combine_labels = ["stat", "binByBinStat", "experiment", "QCDscaleZMiNNLO"]
+            subset = df[df["label"].isin(combine_labels)]
+            subset = subset.fillna(0)
+            combined = np.sqrt((subset[["impact_down", "impact_up", "absimpact", "impact_down_ref", "impact_up_ref", "absimpact_ref"]] ** 2).sum())
+            new_row = pd.DataFrame({
+                "label": ["Experiment"],  # name for the combined row
+                "impact_down": [-combined["impact_down"]],
+                "impact_up": [combined["impact_up"]],
+                "absimpact": [combined["absimpact"]],
+                "impact_down_ref": [-combined["impact_down_ref"]],
+                "impact_up_ref": [combined["impact_up_ref"]],
+                "absimpact_ref": [combined["absimpact_ref"]],
+            })
+
+            # Remove old rows and append the new one
+            df = df[~df["label"].isin(combine_labels)]
+            df = pd.concat([df, new_row], ignore_index=True)
 
     df["label"] = df["label"].apply(lambda l: translate_label.get(l, l))
 

@@ -563,6 +563,8 @@ def make_plot(
         l,
     ) in zip(h_stack, colors, labels):
         # only for labels
+        if h.sum() == 0:
+            continue
         hep.histplot(
             h,
             xerr=False,
@@ -942,7 +944,6 @@ def make_plot(
             ]
 
             for i, (hu, hd) in enumerate(zip(hup, hdown)):
-
                 if scaleVariation[i] != 1:
                     hdiff = hh.addHists(hu, h_inclusive, scale2=-1)
                     hdiff = hh.scaleHist(hdiff, scaleVariation[i])
@@ -1043,8 +1044,8 @@ def make_plot(
         loc=args.titlePos,
         text_size=args.legSize,
     )
-
-    if len(h_stack) < 10:
+    
+    if len(h_stack) <= 10:
         plot_tools.addLegend(
             ax1,
             ncols=args.legCols,
