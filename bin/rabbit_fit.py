@@ -664,9 +664,9 @@ def main():
         mapping = mh.instance_from_class(margs[0], indata, *margs[1:])
         mappings.append(mapping)
 
-    if args.compositemapping:
+    if args.compositeMapping:
         mappings = [
-            mp.Compositemapping(mappings),
+            mp.CompositeMapping(mappings),
         ]
 
     np.random.seed(args.seed)
