@@ -16,7 +16,10 @@ logger = logging.child_logger(__name__)
 
 
 def solve_quad_eq(a, b, c):
-    return 0.5 * (-b + tf.sqrt(b**2 - 4.0 * a * c)) / a
+    # TODO: take care of the negative solution
+    pos = (-b + tf.sqrt(b**2 - 4.0 * a * c)) / (2*a)
+    # neg = (-b - tf.sqrt(b**2 - 4.0 * a * c)) / (2*a)
+    return pos
 
 
 def match_regexp_params(regular_expressions, parameter_names):
@@ -35,7 +38,11 @@ def match_regexp_params(regular_expressions, parameter_names):
 class FitterCallback:
     def __init__(self, xv):
         self.iiter = 0
+        self.niter_without_change = 0
+        self.niter_threshold = 50 # amount of iteration after which if there is no change the fit will terminate
+
         self.xval = xv
+        self.loss = None
 
         self.loss_history = []
         self.time_history = []
@@ -43,18 +50,24 @@ class FitterCallback:
         self.t0 = time.time()
 
     def __call__(self, intermediate_result):
-        loss = intermediate_result.fun
+        if np.all(intermediate_result.x == self.xval) and intermediate_result.fun == self.loss:
+            self.niter_without_change += 1
+            if self.niter_without_change >= self.niter_threshold:
+                raise RuntimeError(f"Loss and parameter values did not change for {self.niter_threshold} iterations")
+        else:
+            self.niter_without_change = 0
+            self.xval = intermediate_result.x
+            self.loss = intermediate_result.fun
 
         logger.debug(
-            f"Iteration {self.iiter}: loss value {loss}"
-        )  # ; status {intermediate_result.status}")
-        if np.isnan(loss):
+            f"Iteration {self.iiter}: loss value {self.loss}"
+        )
+        if np.isnan(self.loss):
             raise ValueError(f"Loss value is NaN at iteration {self.iiter}")
 
-        self.loss_history.append(loss)
+        self.loss_history.append(self.loss)
         self.time_history.append(time.time() - self.t0)
-
-        self.xval = intermediate_result.x
+        
         self.iiter += 1
 
 
@@ -1680,6 +1693,13 @@ class Fitter:
                             )
                             qbeta = -self.nobs * tf.reduce_sum(n2kstat, axis=-1)
                             nbeta = solve_quad_eq(1, pbeta, qbeta)
+
+                            # nbeta_pos, nbeta_neg = solve_quad_eq(1, pbeta, qbeta)
+                            # take_pos = (self.nobs / nbeta_pos)[..., None] * norm_profile**2 + kstat > 0
+                            # take_pos = tf.where(betamask, tf.constant(True, dtype=tf.bool), take_pos)
+                            # take_pos = tf.reduce_all(take_pos, axis=1)
+                            # nbeta = tf.where(take_pos, nbeta_pos, nbeta_neg)
+                            
                             beta = (
                                 beta0
                                 + (self.nobs / nbeta - 1)[..., None]
