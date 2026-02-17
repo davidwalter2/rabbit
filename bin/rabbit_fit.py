@@ -552,6 +552,8 @@ def main():
         fit_time = []
 
         for i, ifit in enumerate(fits):
+            logger.info(f"Now at fit {ifit} ({i+1}/{len(fits)})")
+
             group = ["results"]
 
             if args.pseudoData is None:
