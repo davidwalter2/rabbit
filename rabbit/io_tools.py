@@ -2,9 +2,10 @@ import re
 
 import h5py
 import numpy as np
+import hist
 
 from wums import ioutils  # isort: skip
-
+from wums import boostHistHelpers as hh
 
 def get_fitresult(fitresult_filename, result=None, meta=False):
     if isinstance(fitresult_filename, str):
@@ -157,6 +158,11 @@ def get_pulls_and_constraints(
     return labels, pulls, constraints
 
 
+def rename_axis(ax, rename):
+    ax._ax.metadata["name"] = rename
+    return ax
+    
+
 def get_postfit_hist_cov(fitresult, mapping="BaseMapping", channels=None):
     """
     Return postfit histogram and covariance matrix from selected channels (all if channel is None)
@@ -198,11 +204,33 @@ def get_postfit_hist_cov(fitresult, mapping="BaseMapping", channels=None):
 
         idxs = np.concat([np.arange(s, e) for s, e in zip(starts, stops)])
 
+
         cov = cov[np.ix_(idxs, idxs)]
     else:
         found_channels = [c for c in result["channels"].keys()]
         h_data = [
             c["hist_postfit_inclusive"].get() for k, c in result["channels"].items()
         ]
+
+        # if covariance matrix was constructed with underflow/overflow bins we have to remove them here
+        from copy import deepcopy
+        h = deepcopy(h_data[0])
+
+        x_axes = [deepcopy(a) for a in h.axes]
+        for a in x_axes:
+            hh.renameAxis(h, a.name, f"{a.name}_y")
+
+        y_axes = [a for a in h.axes]
+
+        hcov = hist.Hist(*x_axes, *y_axes)
+        hcov.values(flow=True)[...] = np.reshape(cov, hcov.values(flow=True).shape)
+        cov = hcov.values()
+
+        size = np.prod([a.size for a in x_axes])
+        cov = np.reshape(cov, (size, size))
+
+    nbins = np.sum([np.prod(h.values().shape) for h in h_data])
+    if nbins != cov.shape[0]:
+        raise RuntimeError(f"Covariance matrix with size {cov.shape} does not match number of bins {nbins}")
 
     return h_data, cov, found_channels
