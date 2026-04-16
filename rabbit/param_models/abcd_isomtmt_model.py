@@ -34,7 +34,7 @@ from rabbit.param_models.smooth_extended_abcd_model import SmoothExtendedABCD
 
 
 def _isomtmt_regions(indata, channel_name):
-    """Return (mt_signal_idx, mt_sideband_idx) from the channel's mt axis size."""
+    """Return (mt_signal_idx, mt_sideband_idx, mt_extra_sideband_idx) from the channel's mt axis size."""
     axes = indata.channel_info[channel_name]["axes"]
     mt_ax = next((a for a in axes if a.name == "mt"), None)
     if mt_ax is None:
@@ -94,7 +94,7 @@ class ABCDIsoMT(ABCD):
     """
     ABCD in the (mt × relIso) plane for a single channel.
 
-    Uses the last two mt bins as sideband/ signal and relIso bins 0 / 1 as
+    Uses the last two mt bins as sideband / signal and relIso bins 0 / 1 as
     signal / sideband.  All other axes in the channel become free per-bin
     parameters (outer axes of the ABCD model).
     """
@@ -126,7 +126,7 @@ class ExtendedABCDIsoMT(ExtendedABCD):
     """
     ExtendedABCD in the (mt × relIso) plane for a single channel.
 
-    Uses the last three mt bins as signal / sideband / extra-sideband and
+    Uses the last three mt bins as extra-sideband / sideband / signal and
     relIso bins 0 / 1 as signal / sideband.
     """
 
