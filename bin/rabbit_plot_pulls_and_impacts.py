@@ -645,6 +645,17 @@ def readFitInfoFromFile(
             if normalize:
                 idx = np.argwhere(labels == "Total")
                 impacts /= impacts[idx].flatten()
+
+            if "experiment" in labels and "stat" in labels:
+                idx0 = np.where(labels == "stat")[0]
+                idx1 = np.where(labels == "experiment")[0]
+                idx2 = np.where(labels == "QCDscaleZMiNNLO")[0]
+
+                impacts[idx0] = (
+                    impacts[idx0] ** 2 + impacts[idx1] ** 2 + impacts[idx2] ** 2
+                ) ** 0.5
+                impacts[idx1] = 0
+                impacts[idx2] = 0
         else:
             pulls, pulls_prefit, constraints, constraints_prefit, impacts, labels = out
             if normalize:
