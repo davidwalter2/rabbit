@@ -432,24 +432,22 @@ def make_plot(
         )
 
     if ratio or diff:
-        if args.ratioToData:
-            rlabel = r"Pred\ "
-            if diff:
-                rlabel += r"\,-\,"
-            else:
-                rlabel += r"\,/\,"
-
-            rlabel = f"${rlabel} {args.dataName}$"
-        elif args.noData:
+        if args.noData:
             rlabel = ("Diff." if diff else "Ratio") + " to nominal"
         else:
-            rlabel = args.dataName.replace(" ", r"\ ")
+            if args.ratioToData:
+                rlabel = args.predName.replace(" ", r"\ ")
+                den = args.dataName
+            else:
+                rlabel = args.dataName.replace(" ", r"\ ")
+                den = args.predName
+ 
             if diff:
                 rlabel += r"\,-\,"
+                rlabel = f"${rlabel}{den}$"
             else:
-                rlabel += r"\,/\,"
-
-            rlabel = f"${rlabel} {args.predName}$"
+                # rlabel += r"\,/\,"
+                rlabel = rf"$\frac{{{rlabel}}}{{{den}}}$"
 
         fig, ax1, ratio_axes = plot_tools.figureWithRatio(
             h_inclusive,

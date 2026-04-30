@@ -393,7 +393,7 @@ class SmoothExtendedABCD(ParamModel):
 
         a_safe = tf.where(a_flat == 0.0, tf.ones_like(a_flat) * 1e-10, a_flat)
         bx_safe = tf.where(bx_flat == 0.0, tf.ones_like(bx_flat) * 1e-10, bx_flat)
-        d_flat = c_flat * ax_flat * b_flat**2 / (bx_safe * a_safe**2) * self.mc_factor_D
+        d_flat = c_flat * ax_flat * b_flat**2 / (bx_safe * a_safe**2) #* self.mc_factor_D
 
         nbins = self.indata.nbinsfull if full else self.indata.nbins
         rnorm = tf.ones([nbins, self.indata.nproc], dtype=self.indata.dtype)

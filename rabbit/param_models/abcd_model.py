@@ -264,7 +264,7 @@ class ABCD(ParamModel):
         c = tf.square(param[2 * n :])
 
         b_safe = tf.where(b == 0.0, tf.ones_like(b) * 1e-10, b)
-        d = a * c / b_safe * self.mc_factor_D
+        d = a * c / b_safe #* self.mc_factor_D
 
         nbins = self.indata.nbinsfull if full else self.indata.nbins
         rnorm = tf.ones([nbins, self.indata.nproc], dtype=self.indata.dtype)
