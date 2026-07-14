@@ -536,7 +536,7 @@ def fit(args, fitter, ws, dofit=True):
     parms_variances = None
 
     # take covariance from externalPostfit in case the fit was skipped
-    if dofit or args.externalPostfit is None:
+    if dofit or args.externalPostfit is None or (fitter.compute_cov and fitter.cov_prefit):
         if not args.noEDM and not args.noHessian:
             # compute the covariance matrix and estimated distance to minimum
             _, grad, hess = fitter.loss_val_grad_hess()

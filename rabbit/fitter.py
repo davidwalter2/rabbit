@@ -285,6 +285,8 @@ class Fitter:
             name="var_prefit",
         )
 
+        # indicate if covariance is set to prefit variance or is modified
+        self.cov_prefit = True
         # Full parameter covariance matrix. Allocated only when the
         # postfit Hessian will actually be computed; otherwise None to
         # avoid the O(npar^2) allocation (94 GB for 108k parameters).
@@ -434,6 +436,7 @@ class Fitter:
                     "covariance is allocated). Construct the fitter without "
                     "--noHessian to load an external covariance."
                 )
+            self.cov_prefit = False
             covval = self.cov.numpy()
             covval[np.ix_(idxs, idxs)] = cov_ext[np.ix_(idxs_ext, idxs_ext)]
             self.cov.assign(tf.constant(covval))
