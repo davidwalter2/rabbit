@@ -23,9 +23,37 @@ logger = logging.child_logger(__name__)
 
 
 class FitterCallback:
-    def __init__(self, xv, early_stopping=-1):
+    def __init__(
+        self,
+        xv,
+        early_stopping=-1,
+        grad_probe=None,
+        staleness_threshold=0.0,
+        staleness_window=5,
+        staleness_grace=10,
+    ):
         self.iiter = 0
         self.xval = xv
+
+        # Staleness of the preconditioner, measured on the steps the minimizer
+        # actually takes. The transform whitens the Hessian where it was built,
+        # so in those coordinates the curvature along any direction should be 1.
+        # The secant ratio (dg.ds)/(ds.ds) over consecutive accepted iterates
+        # estimates exactly that, using two gradients already computed -- it
+        # costs nothing. As the fit moves away the ratio drifts off 1, and the
+        # Krylov solver starts paying for a transform that no longer conditions
+        # anything: a handful of such iterations dominated the wall clock of a
+        # 4000-parameter fit (8% of iterations, 65% of the time).
+        #
+        # Waiting for a full stall is too late -- that is the trust radius
+        # already collapsed. This fires while the fit is still moving.
+        self.grad_probe = grad_probe
+        self.staleness_threshold = staleness_threshold
+        self.staleness_window = staleness_window
+        self.staleness_grace = staleness_grace
+        self.curvature_ratios = []
+        self.needs_rebuild = False
+        self._prev = None
 
         self.loss_history = []
         self.time_history = []
@@ -67,6 +95,58 @@ class FitterCallback:
         self.xval = intermediate_result.x
         self.iiter += 1
 
+        self._update_staleness(intermediate_result.x)
+        if self.needs_rebuild:
+            # StopIteration is the only way to halt from a callback:
+            # _call_callback_maybe_halt does `callback(res); return False`, so a
+            # truthy return is discarded and the minimizer runs on. scipy
+            # catches this one and returns a normal result, so unlike the stall
+            # path (which raises ValueError out of minimize) nothing is lost.
+            raise StopIteration("preconditioner is stale; rebuilding")
+
+    def _update_staleness(self, x):
+        """Track the curvature the minimizer sees along the steps it takes.
+
+        ``grad_probe`` returns the (point, gradient) pair of the most recent
+        loss evaluation. It is used only when that point is the iterate scipy
+        just accepted: a trust-region loop evaluates trial points too, and a
+        rejected one would give a secant pair that does not lie along the path.
+        """
+        if self.staleness_threshold <= 0 or self.grad_probe is None:
+            return
+        probe = self.grad_probe()
+        if probe is None:
+            return
+        y, g = probe
+        if y is None or g is None or y.shape != np.shape(x):
+            return
+        if not np.array_equal(y, x):
+            return  # last evaluation was a rejected trial point
+        if self._prev is not None:
+            ds = y - self._prev[0]
+            dg = g - self._prev[1]
+            denom = float(ds @ ds)
+            if denom > 0.0:
+                ratio = float(dg @ ds) / denom
+                if ratio > 0.0:  # negative curvature says nothing about scale
+                    self.curvature_ratios.append(ratio)
+        self._prev = (np.array(y, copy=True), np.array(g, copy=True))
+
+        if (
+            self.iiter >= self.staleness_grace
+            and len(self.curvature_ratios) >= self.staleness_window
+        ):
+            recent = self.curvature_ratios[-self.staleness_window :]
+            drift = float(np.median([abs(np.log(r)) for r in recent]))
+            if drift > np.log(self.staleness_threshold):
+                logger.info(
+                    f"Preconditioner has gone stale at iteration {self.iiter}: "
+                    f"median curvature along the last {self.staleness_window} "
+                    f"steps is {np.exp(drift):.3g}x off the whitened value of 1; "
+                    "rebuilding."
+                )
+                self.needs_rebuild = True
+
 
 # Relative loss improvement below which a restart counts as having bought
 # nothing. Loss values here are O(1e4), so float64 cancellation puts genuine
@@ -90,4 +170,6 @@ def merge_callbacks(acc, cb):
     acc.iiter += cb.iiter
     acc.xval = cb.xval
     acc.stopped_early = cb.stopped_early
+    acc.needs_rebuild = cb.needs_rebuild
+    acc.curvature_ratios.extend(cb.curvature_ratios)
     return acc

@@ -104,6 +104,13 @@ class Fitter:
         )
         self.max_restarts = getattr(options, "maxRestarts", -1)
         self.precondition_ridge = getattr(options, "preconditionRidge", 1e-8)
+        self.precondition_refresh = getattr(options, "preconditionRefresh", 0.0)
+        self.precondition_refresh_window = getattr(
+            options, "preconditionRefreshWindow", 5
+        )
+        self.precondition_max_refreshes = getattr(
+            options, "preconditionMaxRefreshes", 10
+        )
         # jitCompile accepts "auto" (the default), "on", or "off".
         # True / False from programmatic callers are accepted as
         # aliases for "on" / "off". The tri-state is resolved to the
@@ -2356,11 +2363,21 @@ class Fitter:
         # below must pick the new one up.
         pc_cell = [self._build_preconditioner()]
 
+        # Point and gradient of the most recent loss evaluation, in internal
+        # coordinates. The callback uses it to measure how well the transform
+        # still whitens the Hessian; it is whatever the minimizer last asked
+        # for, which is why the callback checks it against the accepted iterate
+        # before using it.
+        last_eval = [None, None]
+
         def scipy_loss(yval):
             pc = pc_cell[0]
             self.x.assign(pc.to_physical(yval))
             val, grad = self.loss_val_grad()
-            return val.__array__(), pc.grad_to_internal(grad.__array__())
+            grad_y = pc.grad_to_internal(grad.__array__())
+            last_eval[0] = np.array(yval, copy=True)
+            last_eval[1] = np.array(grad_y, copy=True)
+            return val.__array__(), grad_y
 
         def scipy_hessp(yval, pval):
             pc = pc_cell[0]
@@ -2427,8 +2444,15 @@ class Fitter:
         callback = None
         prev_loss = None
         attempt = 0
+        refreshes = 0
         while True:
-            cb = FitterCallback(xval, self.earlyStopping)
+            cb = FitterCallback(
+                xval,
+                self.earlyStopping,
+                grad_probe=lambda: tuple(last_eval),
+                staleness_threshold=self.precondition_refresh,
+                staleness_window=self.precondition_refresh_window,
+            )
             try:
                 res = scipy.optimize.minimize(
                     scipy_loss,
@@ -2457,6 +2481,21 @@ class Fitter:
 
             callback = merge_callbacks(callback, cb)
             last_loss = cb.loss_history[-1] if cb.loss_history else None
+
+            # A stale-transform halt is not a stall: the fit was still moving,
+            # the transform had just stopped conditioning it. Rebuild at the
+            # current point and carry on without consuming a restart or asking
+            # whether the loss improved -- that test is about an exhausted
+            # descent, which this is not.
+            if cb.needs_rebuild and (
+                self.precondition_max_refreshes < 0
+                or refreshes < self.precondition_max_refreshes
+            ):
+                refreshes += 1
+                self.x.assign(pc_cell[0].to_physical(xval))
+                pc_cell[0] = self._build_preconditioner()
+                xval = pc_cell[0].from_physical(self.x.numpy())
+                continue
 
             if not cb.stopped_early:
                 break
