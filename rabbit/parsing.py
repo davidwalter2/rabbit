@@ -293,6 +293,39 @@ def common_parser():
         "falls back to no preconditioning.",
     )
     parser.add_argument(
+        "--preconditionRefresh",
+        default=0.0,
+        type=float,
+        help="EXPERIMENTAL, off by default. Rebuild the preconditioner when the "
+        "curvature the minimizer sees along "
+        "its own steps drifts this far from the whitened value of 1 (a factor, so 3 "
+        "means 3x too large or too small). The transform whitens the Hessian where it "
+        "was built; once the fit has moved somewhere else the Krylov solver pays for a "
+        "transform that no longer conditions anything, and waiting for a full stall "
+        "means waiting for the trust radius to collapse first. Measured from gradients "
+        "already computed, so it costs nothing. 0 disables it, leaving rebuilds to "
+        "happen only on a stall. Measured on a 2113-parameter fit it is 1.5-2.5x "
+        "faster but lands 3-48 above the minimum the unrefreshed fit finds: a "
+        "rebuild rescales the gradient that scipy's gtol test is applied to, so a "
+        "point that is not converged can look converged in the new metric and the "
+        "fit stops early. Needs a convergence test in a fixed metric before it is "
+        "safe to turn on.",
+    )
+    parser.add_argument(
+        "--preconditionRefreshWindow",
+        default=5,
+        type=int,
+        help="Number of recent steps the drift above is measured over (median), so a "
+        "single badly scaled step does not trigger a rebuild.",
+    )
+    parser.add_argument(
+        "--preconditionMaxRefreshes",
+        default=10,
+        type=int,
+        help="Cap on stale-transform rebuilds per fit, -1 for no cap. Guards against "
+        "thrashing if the curvature simply cannot be whitened globally.",
+    )
+    parser.add_argument(
         "--hvpMethod",
         default="revrev",
         type=str,
