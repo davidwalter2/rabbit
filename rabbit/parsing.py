@@ -193,6 +193,20 @@ def common_parser():
         "no progress rather than exiting. Specify -1 to disable.",
     )
     parser.add_argument(
+        "--stallRelTol",
+        default=0.0,
+        type=float,
+        help="Relative loss improvement over the --earlyStopping window below "
+        "which the fit counts as stalled. The default 0.0 is the original test, "
+        "which fires only on literally NO improvement -- so a fit that crawls "
+        "is never detected and, with --maxRestarts, never gets its "
+        "preconditioner rebuilt at the point it has actually reached. Something "
+        "like 1e-4 treats 'improving by a hundredth of a percent per hundred "
+        "iterations' as the stall it is. Costs one reference-Hessian evaluation "
+        "per restart, so it pays off whenever the remaining iterations are worth "
+        "more than that.",
+    )
+    parser.add_argument(
         "--maxRestarts",
         default=-1,
         type=int,

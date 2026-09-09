@@ -75,6 +75,7 @@ class Fitter:
         self.indata = indata
 
         self.earlyStopping = options.earlyStopping
+        self.stallRelTol = getattr(options, "stallRelTol", 0.0)
         self.globalImpactsFromJVP = globalImpactsFromJVP
 
         if self.indata.systematic_type not in Fitter.valid_systematic_types:
@@ -2315,7 +2316,16 @@ class Fitter:
         # formed (memory, or a tracing failure on a large model) fall back to an
         # unpreconditioned fit rather than taking the whole job down.
         try:
+            _t_ref = time.time()
             hess_np = self._reference_matrix()
+            # Time it: this is a FULL Hessian at the current point, and it is
+            # the entire cost of a preconditioner rebuild. Whether restarting
+            # aggressively is worth it is exactly this number against the
+            # remaining iterations, so it should not have to be guessed.
+            logger.debug(
+                f"[timing] preconditioner reference matrix "
+                f"({self.precondition_from}): {time.time() - _t_ref:.1f} s"
+            )
         except Exception as ex:
             logger.warning(
                 f"Could not compute the reference Hessian for preconditioning ({ex}); "
@@ -2453,7 +2463,12 @@ class Fitter:
 
         with snapshot_on_signal(snapshotter):
             while True:
-                cb = FitterCallback(xval, self.earlyStopping, snapshotter=snapshotter)
+                cb = FitterCallback(
+                    xval,
+                    self.earlyStopping,
+                    snapshotter=snapshotter,
+                    stall_rel_tol=self.stallRelTol,
+                )
                 try:
                     res = scipy.optimize.minimize(
                         scipy_loss,

@@ -23,7 +23,7 @@ logger = logging.child_logger(__name__)
 
 
 class FitterCallback:
-    def __init__(self, xv, early_stopping=-1, snapshotter=None):
+    def __init__(self, xv, early_stopping=-1, snapshotter=None, stall_rel_tol=0.0):
         self.iiter = 0
         self.xval = xv
         # Optional rabbit.snapshot.Snapshotter. The callback is the only place
@@ -38,6 +38,16 @@ class FitterCallback:
         self.t0 = time.time()
 
         self.early_stopping = early_stopping
+        # Relative improvement over the window below which the fit counts as
+        # stalled. 0.0 keeps the original test, which fires only on LITERALLY no
+        # improvement -- and a fit that crawls never satisfies that. Measured on
+        # a 3720-parameter data fit: the loss fell 4.6e7 -> 2.7e4 and then
+        # improved by ~1e-4 relative per iteration for hundreds of iterations at
+        # 100+ s each, so the stall detector never fired, no restart happened,
+        # and the preconditioner built at the STARTING point was still in use
+        # three decades of loss later. A crawl is a stall for every practical
+        # purpose; this makes it detectable.
+        self.stall_rel_tol = float(stall_rel_tol)
         # set just before raising, so fit() can tell a recoverable stall apart
         # from a genuine error and restart instead of giving up
         self.stopped_early = False
@@ -56,15 +66,23 @@ class FitterCallback:
         if np.isnan(loss):
             raise ValueError(f"Loss value is NaN at iteration {self.iiter}")
 
-        if (
-            self.early_stopping > 0
-            and len(self.loss_history) > self.early_stopping
-            and self.loss_history[-self.early_stopping] <= loss
-        ):
-            self.stopped_early = True
-            raise ValueError(
-                f"No reduction in loss after {self.early_stopping} iterations, early stopping."
-            )
+        if self.early_stopping > 0 and len(self.loss_history) > self.early_stopping:
+            ref = self.loss_history[-self.early_stopping]
+            gained = ref - loss
+            # scale by |ref| so the threshold means the same thing at loss 1e7
+            # and at loss 1e4; ref == 0 falls back to the absolute test
+            budget = self.stall_rel_tol * abs(ref)
+            if gained <= budget:
+                self.stopped_early = True
+                how = (
+                    f"only {gained / abs(ref):.3g} relative"
+                    if ref
+                    else f"only {gained:.3g} absolute"
+                )
+                raise ValueError(
+                    f"Loss improved {how} over {self.early_stopping} iterations "
+                    f"(threshold {self.stall_rel_tol:.3g}), early stopping."
+                )
 
         self.loss_history.append(loss)
         self.time_history.append(elapsed)
