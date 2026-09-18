@@ -137,9 +137,28 @@ Bin-by-bin statistical uncertainties on the templates are added by default and c
 The Barlow-Beeston method is used to add implicit nuisance parameters for each template bin.
 By default, the lite variant is used where one parameter is introduced per template bin, for the sum of all processes. 
 The Barlow-Beeston-full method can be used by specifying `--binByBinStatMode full` which introduces implicit nuisance parameters for each process and each template bin.
-By default these nuisance parameters are multiplied to the expected events and follow a gamma distribution for the probability density.
+By default these nuisance parameters are multiplied to the expected events and follow a gamma distribution for the probability density, in both `lite` and `full` mode.
 Gaussian uncertainties can also be used with `--binByBinStatType normal-additive` for an additive scaling or `--binByBinStatType normal-multiplicative` for a multiplicative scaling.
 In the case of `--binByBinStatMode full` and `--binByBinStatType gamma` no analytic solution is available and in each bin a 1D minimization is performed using Newton's method which can significantly increase the time required in the fit. 
+
+#### Why gamma is the default
+
+The gamma constraint is written as the auxiliary Poisson measurement `Poisson(k·β0 | k·β)` with `k = sumw²/sumw2` effective MC events, equivalently a `Gamma(k·β0 + 1, k)` prior on `β` — **mode** at `β0`, not mean at `β0`.
+That normalisation matters. In `lite` mode the analytic profile is `β̂ = (n + k·β0) / (μ + k)`, and substituting it back gives
+
+```
+ln L_p(μ) = n ln μ - (n+k) ln(μ+k) + const
+```
+
+which is exactly the negative binomial, i.e. the exact Poisson ⊗ Gamma likelihood with `μ` marginalised over the MC statistical uncertainty.
+The profile is therefore not an approximation to the marginal likelihood — it *is* the marginal likelihood, and the extra power of `β` relative to a mean-`β0` Gamma is precisely the Laplace/marginalisation term that would otherwise be missing.
+Consequently `E[μ·β̂ - n] = 0` exactly (over both the data and the MC throw), so the profiled fit carries no O(1/k) Neyman-Scott bias, and the curvature of `ln L_p` equals the negative-binomial information `k/(μ(μ+k))`.
+
+`normal-multiplicative` is the Gaussian approximation to the same constraint, with a prior centred (not moded) at `β0`, and does not share this property: its profiled yields are biased by `E[μ·β̂ - n] = -[ρ/(1+ρ)]²` events per bin with `ρ = μ/k`.
+The bias is an absolute number of order 0.01–1 events per bin regardless of the bin's size, so the *relative* distortion varies as `1/μ` across a template — a shape distortion, not a normalisation shift, and therefore not absorbed by free normalisations.
+Adding a Laplace term to recover the marginal does not fix it in `full` mode, where the per-process `β` do not decouple.
+For this reason `automatic` selects `gamma` in both modes; use `normal-multiplicative` only when the closed-form profile is worth that bias.
+With `--covarianceFit` only the normal forms are available and `automatic` selects `normal-additive`, whose profile *is* exact (Gaussian ⊗ Gaussian, with a `μ`-independent Laplace determinant).
 
 ### Mappings
 Perform mappings on the parameters and observables (the histogram bins in the (masked) channels). 

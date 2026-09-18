@@ -223,6 +223,149 @@ def test_valid_types_constant():
     assert "normal-multiplicative" in VALID_BIN_BY_BIN_STAT_TYPES
 
 
+# --- statistical properties of the profiled gamma constraint -----------------
+#
+# The gamma constraint is the auxiliary-Poisson form Poisson(k·β0 | k·β),
+# i.e. a Gamma(k·β0 + 1, k) prior on β (mode at β0, *not* mean at β0). That
+# one extra power of β relative to a mean-β0 Gamma is exactly the Laplace
+# term of the marginalisation, so in lite mode the analytic profile is not an
+# approximation to the Poisson ⊗ Gamma likelihood — it *is* that likelihood.
+# The tests below pin that down, because it is invisible in the code and is
+# the reason the profiled fit carries no O(1/k) Neyman-Scott bias.
+
+
+def _profile_lite(bb, mu, nobs):
+    """Run the real analytic profile and return (nexp, beta)."""
+    mu = np.atleast_1d(np.asarray(mu, dtype=np.float64))
+    nobs = np.atleast_1d(np.asarray(nobs, dtype=np.float64))
+    nexp, _, beta = bb.profile_and_apply(
+        tf.constant(mu),
+        tf.constant(mu[:, None]),
+        tf.constant(nobs),
+        None,
+        tf.math.log(tf.constant(nobs)),
+        profile=True,
+        compute_norm=False,
+        full=False,
+    )
+    return nexp.numpy(), beta.numpy()
+
+
+def _profiled_nll_lite(bb, mu, nobs):
+    """Poisson term (saturated-offset form, as the Fitter builds it) + lbeta(β̂)."""
+    nexp, beta = _profile_lite(bb, mu, nobs)
+    ln = np.sum(-nobs * (np.log(nexp) - np.log(nobs)) + nexp - nobs)
+    return ln + float(bb.lbeta(tf.constant(beta)).numpy())
+
+
+def test_gamma_lite_profiled_beta_closed_form():
+    """β̂ = (n + k·β0) / (μ + k)."""
+    sumw = np.array([100.0, 500.0, 40.0])
+    sumw2 = np.array([2.0, 10.0, 16.0])
+    nobs = np.array([95.0, 520.0, 33.0])
+    bb = _make_bbstat(sumw=sumw, sumw2=sumw2, binByBinStatType="gamma")
+    bb.beta0_default_assign()
+    bb.beta_default_assign()
+    k = sumw**2 / sumw2
+    for scale in (0.8, 1.0, 1.3):
+        mu = sumw * scale
+        _, beta = _profile_lite(bb, mu, nobs)
+        np.testing.assert_allclose(beta, (nobs + k) / (mu + k), rtol=1e-13)
+
+
+def test_gamma_lite_profile_equals_negative_binomial():
+    """The profiled gamma NLL is the exact Poisson ⊗ Gamma (negative binomial)
+    likelihood, up to a constant independent of the expectation.
+
+    ln L_p(μ) = n ln μ - (n+k) ln(μ+k) + const, i.e. NB(n; r=k, p=k/(k+μ)).
+    If someone ever "corrects" the constraint to a mean-1 Gamma (β^{k-1}),
+    or adds a Laplace/marginalisation term on top of the profile, this breaks.
+    """
+    nbinom = pytest.importorskip("scipy.stats").nbinom
+    sumw = np.array([100.0, 500.0, 40.0, 1000.0])
+    sumw2 = np.array([2.0, 10.0, 16.0, 1.0])
+    nobs = np.array([95.0, 520.0, 33.0, 1010.0])
+    k = sumw**2 / sumw2
+    bb = _make_bbstat(sumw=sumw, sumw2=sumw2, binByBinStatType="gamma")
+    bb.beta0_default_assign()
+    bb.beta_default_assign()
+
+    offsets = []
+    for scale in (0.8, 0.95, 1.0, 1.05, 1.3):
+        mu = sumw * scale
+        got = _profiled_nll_lite(bb, mu, nobs)
+        ref = -nbinom.logpmf(nobs, k, k / (k + mu)).sum()
+        offsets.append(got - ref)
+    # difference must be a constant (μ-independent), i.e. the two agree on
+    # every likelihood ratio
+    assert np.allclose(offsets, offsets[0], atol=1e-8)
+
+
+def test_gamma_lite_profile_residual_is_linear_and_unbiased():
+    """E[μ·β̂ - n] = 0 exactly, over both the data and the MC throw.
+
+    μ·β̂ - n is the per-bin profile score (envelope theorem), so a zero
+    expectation means the profiled fit has no Neyman-Scott bias for *any*
+    model parameter. It holds because the residual is k(μ-n)/(μ+k), linear
+    in n, and linear in the MC count once μ = ν·m/K and k = m are inserted.
+    """
+    poisson = pytest.importorskip("scipy.stats").poisson
+
+    # exact algebraic identity first
+    sumw, sumw2, nobs = np.array([80.0]), np.array([4.0]), np.array([91.0])
+    bb = _make_bbstat(sumw=sumw, sumw2=sumw2, binByBinStatType="gamma")
+    bb.beta0_default_assign()
+    bb.beta_default_assign()
+    k = sumw**2 / sumw2
+    mu = sumw * 1.1
+    nexp, _ = _profile_lite(bb, mu, nobs)
+    np.testing.assert_allclose(nexp - nobs, k * (mu - nobs) / (mu + k), rtol=1e-13)
+
+    # and the exact double-Poisson expectation: data n ~ Pois(nu),
+    # MC m ~ Pois(K) with template w = nu·m/K so that kstat = m
+    nu, K = 30.0, 40.0
+    n = np.arange(0, 120, dtype=np.float64)
+    m = np.arange(1, 140, dtype=np.float64)
+    N, M = np.meshgrid(n, m, indexing="ij")
+    w = poisson.pmf(n, nu)[:, None] * poisson.pmf(m, K)[None, :]
+    mu_grid = nu * M / K  # expectation at the true parameter
+    resid = mu_grid * (N + M) / (mu_grid + M) - N  # μ·β̂ - n
+    assert float((w * resid).sum()) == pytest.approx(0.0, abs=1e-9)
+
+
+def test_normal_multiplicative_lite_profile_is_biased():
+    """The Gaussian approximation does *not* share that property.
+
+    Documented rather than fixed: E[μ·β̂ - n] = -[ρ/(1+ρ)]² events per bin
+    with ρ = ν/k, which is why 'automatic' selects gamma in both modes.
+    """
+    poisson = pytest.importorskip("scipy.stats").poisson
+    nu, K = 30.0, 40.0
+    n = np.arange(0, 120, dtype=np.float64)
+    m = np.arange(1, 140, dtype=np.float64)
+    N, M = np.meshgrid(n, m, indexing="ij")
+    w = poisson.pmf(n, nu)[:, None] * poisson.pmf(m, K)[None, :]
+    mu_grid = nu * M / K
+    # β̂ from k·β² + (μ - k·β0)·β - n = 0, the closed form the lite branch solves
+    beta = ((M - mu_grid) + np.sqrt((M - mu_grid) ** 2 + 4 * M * N)) / (2 * M)
+    bias = float((w * (mu_grid * beta - N)).sum())
+    rho = nu / K
+    assert bias == pytest.approx(-((rho / (1 + rho)) ** 2), rel=2e-2)
+    assert bias < -1e-3  # unambiguously nonzero, unlike the gamma case
+
+
+def test_automatic_type_is_gamma_in_both_modes():
+    """'automatic' must not fall back to the biased Gaussian form in full mode."""
+    for mode in ("lite", "full"):
+        bb = _make_bbstat(
+            sumw=np.array([[10.0, 5.0]]),
+            sumw2=np.array([[10.0, 5.0]]),
+            binByBinStatType="automatic",
+            binByBinStatMode=mode,
+        )
+        assert bb.binByBinStatType == "gamma"
+
+
 if __name__ == "__main__":
     import sys
 

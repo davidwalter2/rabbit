@@ -75,10 +75,18 @@ class BinByBinStat:
 
         if options.binByBinStatType == "automatic":
             if covarianceFit:
+                # Only the normal forms are supported against a data
+                # covariance; additive keeps the profile linear.
                 self.binByBinStatType = "normal-additive"
-            elif options.binByBinStatMode == "full":
-                self.binByBinStatType = "normal-multiplicative"
             else:
+                # "gamma" is the auxiliary-Poisson constraint
+                # Poisson(k·β0 | k·β), the correct form for a template
+                # built from k effective MC events. In lite mode its
+                # analytic profile reproduces the exact Poisson ⊗ Gamma
+                # (negative binomial) likelihood, so the profiled fit is
+                # free of the O(1/k) Neyman-Scott bias that the Gaussian
+                # approximation "normal-multiplicative" carries. Both
+                # modes therefore default to it.
                 self.binByBinStatType = "gamma"
         else:
             self.binByBinStatType = options.binByBinStatType
@@ -188,10 +196,13 @@ class BinByBinStat:
 
             if self.binByBinStatType in ["gamma", "normal-multiplicative"]:
                 if self.binByBinStatType == "gamma" and self.binByBinStatMode == "full":
-                    logger.warning(
-                        "Running with '--binByBinStatType gamma "
-                        "--binByBinStatMode full' is experimental and "
-                        "results should be taken with care"
+                    logger.info(
+                        "'--binByBinStatType gamma --binByBinStatMode full' "
+                        "has no closed-form profile; β is profiled per bin "
+                        "with a 1D Newton solve, which costs extra time per "
+                        "NLL evaluation. '--binByBinStatType "
+                        "normal-multiplicative' is closed-form but biases the "
+                        "profiled yields by O(1/kstat) per bin."
                     )
                     self.nbeta = tf.Variable(
                         tf.ones_like(nobs_template), trainable=True, name="nbeta"

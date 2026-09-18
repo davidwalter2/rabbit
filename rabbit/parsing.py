@@ -493,7 +493,11 @@ def common_parser():
         "--binByBinStatType",
         default="automatic",
         choices=["automatic", *VALID_BIN_BY_BIN_STAT_TYPES],
-        help="probability density for bin-by-bin statistical uncertainties, ('automatic' is 'gamma' except for data covariance where it is 'normal')",
+        help="probability density for bin-by-bin statistical uncertainties. "
+        "'automatic' is 'gamma' except with --covarianceFit, where it is "
+        "'normal-additive'. 'gamma' is the auxiliary-Poisson constraint and is "
+        "the statistically correct form; 'normal-multiplicative' is its Gaussian "
+        "approximation, closed-form in full mode but biased by O(1/kstat) per bin",
     )
     parser.add_argument(
         "--binByBinStatMode",
