@@ -71,6 +71,7 @@ class BinByBinStat:
         self.enabled = not options.noBinByBinStat
         self.binByBinStatMode = options.binByBinStatMode
         self.minBBKstat = getattr(options, "minBBKstat", 0.0)
+        self.toy_mask_recompute = getattr(options, "toyMaskRecompute", False)
         self.dynamic = self.enabled and getattr(options, "binByBinStatDynamic", False)
 
         if self.dynamic:
@@ -171,7 +172,7 @@ class BinByBinStat:
                     self.varbeta = self.indata.sumw2
                     self.sumw = self.indata.sumw
 
-            self.betamask = (self.varbeta == 0.0) | (self.sumw == 0.0)
+            self._betamask = (self.varbeta == 0.0) | (self.sumw == 0.0)
             if self.minBBKstat > 0.0:
                 # Mask (bin, process) entries with effective MC stats below
                 # threshold to avoid ill-conditioned profiles (e.g. from
@@ -193,8 +194,14 @@ class BinByBinStat:
                         f"--minBBKstat {self.minBBKstat}: masking {n_extra} "
                         "additional low-stat (bin, process) entries"
                     )
-                self.betamask = self.betamask | low_stat
+                self._betamask = self._betamask | low_stat
             self.kstat = tf.where(self.betamask, 1.0, self.sumw**2 / self.varbeta)
+            # per-toy mask study (scratch): the template mask, and the mask
+            # the likelihood reads, which a frequentist toy may extend
+            self.betamask_static = self._betamask
+            self._betamask_var = tf.Variable(
+                self._betamask, trainable=False, name="betamask"
+            )
 
             if self.binByBinStatType in ["gamma", "normal-multiplicative"]:
                 if self.binByBinStatType == "gamma" and self.binByBinStatMode == "full":
@@ -236,6 +243,16 @@ class BinByBinStat:
 
     # --- helpers -----------------------------------------------------------
 
+    @property
+    def betamask(self):
+        """The mask the likelihood reads: the template one, or a toy's
+        (per-toy mask study). Read once per evaluation into a tensor, so
+        the gamma + full Newton loop does not capture the Variable."""
+        var = getattr(self, "_betamask_var", None)
+        if var is None:
+            return self._betamask
+        return tf.convert_to_tensor(var)
+
     def default_beta0(self):
         """Default β0 tensor: 1 for multiplicative constraints, 0 for additive."""
         if self.binByBinStatType in ["gamma", "normal-multiplicative"]:
@@ -273,6 +290,8 @@ class BinByBinStat:
         self.logbeta0.assign(self.log_beta0(values))
 
     def beta0_default_assign(self):
+        if getattr(self, "_betamask_var", None) is not None:
+            self._betamask_var.assign(self.betamask_static)
         self.set_beta0(self.default_beta0())
 
     def beta_default_assign(self):
@@ -391,6 +410,14 @@ class BinByBinStat:
                 tf.constant(0.0, dtype=self.kstat.dtype),
                 beta0gen,
             )
+            if self.toy_mask_recompute:
+                # the toy's resampled effective MC count, masked by the
+                # template rule: no count, or fewer than --minBBKstat
+                count = self.kstat * beta0gen
+                low = count == 0.0
+                if self.minBBKstat > 0.0:
+                    low = low | (count < self.minBBKstat)
+                self._betamask_var.assign(self.betamask_static | low)
             self.set_beta0(self._keep_masked(beta0gen, self.default_beta0()))
         else:
             if self.binByBinStatType == "normal-multiplicative":
