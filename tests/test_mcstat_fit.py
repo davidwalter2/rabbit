@@ -257,13 +257,12 @@ def test_asimov_is_recentred_with_the_expected_covariance(toy, args, tmp_path):
     np.testing.assert_allclose(S_gn_asimov, gauss_newton_part(), rtol=1e-6)
 
 
-def test_asimov_recentring_carries_over_to_the_saturated_composite(tmp_path):
-    """On an Asimov dataset the main de-biased objective is recentred at the
-    generating point; the saturated projection test re-inits a copy with the
-    composite model, which rebuilds the recentring at zero. Recentred again at
-    its null point (as rabbit_fit.py does), the saturated fit stays there and
-    the projection statistic vanishes, as for any Asimov dataset; without it the
-    composite would drift to the raw de-biased minimum."""
+def _asimov_saturated_composite(tmp_path, unscaled_last_group):
+    """The k=2 de-biased fit on its Asimov dataset, recentred, and a factory of
+    copies re-initialised with a saturated composite, 6 groups of 10 bins with
+    one scale each, at its null point (the main minimum, scales at 1) as
+    bin/rabbit_fit.py sets it up. With `unscaled_last_group` the last group's
+    bins keep scale 1. Returns (nll_main, composite)."""
     import copy
 
     from rabbit.param_models.param_model import (
@@ -273,6 +272,9 @@ def test_asimov_recentring_carries_over_to_the_saturated_composite(tmp_path):
 
     ngroup = 6
     groups = np.repeat(np.arange(ngroup), SMALL_NBINS // ngroup)
+    if unscaled_last_group:
+        ngroup -= 1
+        groups = np.where(groups == ngroup, -1, groups)
     chinfo = {"ch0": {"axes": [hist.axis.Regular(ngroup, 0, 1, name="g")]}}
     fn, _ = make_small_fold_toy(tmp_path, 2)
     f = fit_toy(fn, tmp_path, "--allowNegativeParam", "--mcStatDebias", "kfold")
@@ -282,7 +284,7 @@ def test_asimov_recentring_carries_over_to_the_saturated_composite(tmp_path):
     assert f.mcstat_asimov
     nll_main = float(f.reduced_nll().numpy())
 
-    def saturated(recentre):
+    def composite():
         orig = f.param_model
         comp = CompositeParamModel(
             [orig, SaturatedProjectModel(f.indata, chinfo, {"ch0": groups})]
@@ -294,6 +296,27 @@ def test_asimov_recentring_carries_over_to_the_saturated_composite(tmp_path):
         fs.x[: orig.nparams].assign(xm[: orig.nparams])
         fs.x[comp.nparams :].assign(xm[orig.nparams :])
         fs.arm_regularizers()
+        return fs
+
+    return nll_main, composite
+
+
+def test_asimov_recentring_carries_over_to_the_saturated_composite(tmp_path):
+    """On an Asimov dataset the main de-biased objective is recentred at the
+    generating point; the saturated projection test re-inits a copy with the
+    composite model, which rebuilds the recentring at zero. Recentred again at
+    its null point (as rabbit_fit.py does), the saturated fit stays there and
+    the projection statistic vanishes, as for any Asimov dataset; without it the
+    composite would drift to the raw de-biased minimum.
+
+    The last group is left unscaled, so the null point is a strict minimum.
+    With every bin scaled the null point is a saddle (strict xfail below), and
+    whether a fit from it stays put depended on uninitialised memory in scipy's
+    trust-krylov: this test was flaky."""
+    nll_main, composite = _asimov_saturated_composite(tmp_path, True)
+
+    def saturated(recentre):
+        fs = composite()
         if recentre:
             fs.set_mcstat_asimov(True)
         fs.minimize(mcstat_warm_start=False)
@@ -301,6 +324,45 @@ def test_asimov_recentring_carries_over_to_the_saturated_composite(tmp_path):
 
     assert abs(saturated(True)) < 1e-6
     assert saturated(False) > 1e-3
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="the linear Asimov recentring -g0^T (x - x0) breaks the exact common "
+    "normalization of the POIs and the bin scales: the null point is a saddle",
+)
+def test_asimov_recentred_saturated_composite_is_bounded_at_the_null(tmp_path):
+    """With every bin scaled, the POIs (linear) and the bin scales (stored as
+    sqrt) share an exact common normalization, mu -> mu / c^2 and sqrt-scale ->
+    c sqrt-scale, along which the de-biased objective is flat: the full and
+    half predictions do not change. The linear recentring term is not: with
+    G_mu and G_s the sums of g0 over the POIs and over the scales (G_s = 2 G_mu,
+    g0 being orthogonal to the orbit at c = 1) it adds
+    -[G_mu (c^-2 - 1) + G_s (c - 1)], unbounded below on both sides of the null
+    point (G_mu = 29.7 here: -59 at c = 1/2, -37 at c = 2; Hessian eigenvalue
+    -12.9 along the orbit at the null).
+
+    The saturated fit therefore has no minimum to stay at: trust-exact,
+    tf-trust-exact and trust-ncg leave the null point along the orbit. scipy's
+    trust-krylov breaks down in its first CG step on the ~1e-15 gradient there
+    (p^T H p below trlib's absolute zero, 2e-16), and its Lanczos switch at
+    iteration 0 then reads a never-written entry of its np.empty work array
+    (gamma[-1]): 0, NaN or a denormal there give a NaN step and the fit stays,
+    a normal number sends it off along the orbit (2 deltaNLL 4.8e5 in CI).
+    Recentring that keeps the symmetries of the objective, e.g. through the
+    predictions rather than the parameters, makes this pass."""
+    nll_main, composite = _asimov_saturated_composite(tmp_path, False)
+    fs = composite()
+    fs.set_mcstat_asimov(True)
+    x_null = fs.x.numpy()
+    norig = fs.param_model.param_models[0].nparams  # the POIs, linear
+    nsat = fs.param_model.nparams
+    for c in (0.5, 2.0):
+        xc = x_null.copy()
+        xc[:norig] /= c**2
+        xc[norig:nsat] *= c
+        fs.x.assign(xc)
+        assert float(fs.reduced_nll().numpy()) >= nll_main - 1e-9, c
 
 
 def test_asimov_split_meat_uses_the_data_covariance(tmp_path):
