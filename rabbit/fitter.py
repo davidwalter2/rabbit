@@ -495,7 +495,7 @@ class Fitter:
                 # fitresult from rabbit
                 x_ext = fext["x"][...]
                 parms_ext = fext["parms"][...].astype(str)
-                if "cov" in fext.keys():
+                if "cov" in fext.keys() and self.cov is not None:
                     cov_ext = fext["cov"][...]
             else:
                 # fitresult from rabbit
@@ -504,7 +504,7 @@ class Fitter:
 
                 x_ext = h_parms_ext.values()
                 parms_ext = np.array(h_parms_ext.axes["parms"])
-                if "cov" in h5results_ext.keys():
+                if "cov" in h5results_ext.keys() and self.cov is not None:
                     cov_ext = h5results_ext["cov"].get().values()
 
         xvals = self.x.numpy()
@@ -519,13 +519,6 @@ class Fitter:
         self.x.assign(xvals)
 
         if cov_ext is not None:
-            if self.cov is None:
-                raise RuntimeError(
-                    "load_fitresult: external covariance was provided but "
-                    "the fitter was constructed with --noHessian (no full "
-                    "covariance is allocated). Construct the fitter without "
-                    "--noHessian to load an external covariance."
-                )
             covval = self.cov.numpy()
             covval[np.ix_(idxs, idxs)] = cov_ext[np.ix_(idxs_ext, idxs_ext)]
             self.cov.assign(tf.constant(covval))
