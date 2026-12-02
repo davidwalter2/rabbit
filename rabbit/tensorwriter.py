@@ -28,8 +28,12 @@ class TensorWriter:
         zero_syst_low_neff=0.0,
         zero_syst_low_neff_procs=None,
         mcstat_fold_min_kstat=3.0,
+        allow_empty_bin_migrations=False,
     ):
         self.allow_negative_expectation = allow_negative_expectation
+        if allow_empty_bin_migrations and (sparse or systematic_type != "normal"):
+            raise ValueError("Additive migrations into empty bins require dense normal systematics")
+        self.allow_empty_bin_migrations = allow_empty_bin_migrations
 
         self.systematic_type = systematic_type
 
@@ -2357,9 +2361,16 @@ class TensorWriter:
             dict_logk[channel][process][syst_name] = values
             return
 
-        norm = self.dict_norm[channel][process]
-        # ensure that systematic tensor is sparse where normalization matrix is sparse
-        logk = np.where(np.equal(norm, 0.0), 0.0, logk)
+        # Masked signed observables can have nonzero derivatives at zero.
+        # An experimental variation can also migrate selected events into a
+        # detector bin where this process has no nominal entries.
+        if (
+            self.sparse
+            or self.systematic_type != "normal"
+            or (not self.channels[channel]["masked"] and not self.allow_empty_bin_migrations)
+        ):
+            norm = self.dict_norm[channel][process]
+            logk = np.where(np.equal(norm, 0.0), 0.0, logk)
         if self.sparse:
             indices = np.transpose(np.nonzero(logk))
             dict_logk_indices[channel][process][syst_name] = indices
