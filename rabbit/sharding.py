@@ -224,6 +224,8 @@ class ShardIndataView:
         self.nbins = nb
         self.nbinsfull = nb
         self.nbinsmasked = 0
+        response = getattr(indata, "measured_response", None)
+        self.measured_response = response.shard(self.start, self.stop, device) if response else None
         self.nproc = indata.nproc
         self.nsyst = indata.nsyst
         self.symmetric_tensor = indata.symmetric_tensor
