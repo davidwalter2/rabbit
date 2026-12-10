@@ -217,7 +217,7 @@ def _minimize_trust_region(
     elif not success:
         logger.warning(_STATUS_MESSAGES[warnflag])
 
-    return OptimizeResult(
+    res = OptimizeResult(
         x=x,
         fun=float(m.fun),
         trust_radius=trust_radius,
@@ -229,6 +229,9 @@ def _minimize_trust_region(
         nhev=nhev,
         message=_STATUS_MESSAGES[warnflag],
     )
+    if hasattr(m, "hess"):
+        res._final_hess_state = (x.copy(), m.fun, m.jac, m.hess)
+    return res
 
 
 def minimize_trust_exact(
