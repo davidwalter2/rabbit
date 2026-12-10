@@ -6770,13 +6770,11 @@ class Fitter:
         # below must pick the new one up.
         pc_cell = [self._build_preconditioner()]
 
-        # With frozen parameters the dense-Hessian minimizers iterate over the
-        # floating ones only (see FloatingCoordinates): scipy_loss, scipy_hess,
-        # native_loss and native_closure take and return their coordinates.
-        # The identity for every other minimizer, and with nothing frozen.
+        # Unconstrained minimizers iterate over floating coordinates only.
+        # Constrained fits retain the full coordinate system of their Jacobians.
         floating = FloatingCoordinates(
             self.floating_indices
-            if self.minimizer_method in DENSE_HESSIAN_METHODS
+            if self.minimizer_method not in CONSTRAINED_METHODS
             and len(self.frozen_indices)
             and len(self.floating_indices)
             else None
@@ -6802,13 +6800,14 @@ class Fitter:
 
         def scipy_hessp(yval, pval):
             pc = pc_cell[0]
-            self.x.assign(pc.to_physical(yval))
+            self.x.assign(pc.to_physical(floating.embed(yval)))
 
             def hvp(v):
                 _, _, hessp = self.loss_val_grad_hessp(tf.convert_to_tensor(v))
                 return hessp.__array__()
 
-            return pc.hessp_to_internal(np.asarray(pval, dtype=np.float64), hvp)
+            hp = pc.hessp_to_internal(floating.embed_direction(pval), hvp)
+            return floating.restrict(hp)
 
         def log_diagnostics(grad, hess):
             # on the floating block: a frozen parameter's zero row and column
@@ -6850,15 +6849,15 @@ class Fitter:
 
         def native_grad_closure(yval):
             pc = pc_cell[0]
-            self.x.assign(pc.to_physical(yval))
+            self.x.assign(pc.to_physical(floating.embed(yval)))
             val, grad = self.loss_val_grad()
             if pc.enabled:
                 grad = tf.constant(pc.grad_to_internal(grad.__array__()))
-            return float(val), grad
+            return float(val), floating.restrict(grad)
 
         def native_set_point(yval):
             pc = pc_cell[0]
-            self.x.assign(pc.to_physical(yval))
+            self.x.assign(pc.to_physical(floating.embed(yval)))
 
         def native_hessp():
             # internal-coordinate HVP, graph-compatible: the pc transform runs
@@ -6869,15 +6868,15 @@ class Fitter:
             if transforms is None:
 
                 def hessp(v):
-                    _, _, hp = self.loss_val_grad_hessp(v)
-                    return hp
+                    _, _, hp = self.loss_val_grad_hessp(floating.embed_direction(v))
+                    return floating.restrict(hp)
 
             else:
                 apply_T, apply_TT = transforms
 
                 def hessp(v):
-                    _, _, hp = self.loss_val_grad_hessp(apply_T(v))
-                    return apply_TT(hp)
+                    _, _, hp = self.loss_val_grad_hessp(apply_T(floating.embed_direction(v)))
+                    return floating.restrict(apply_TT(hp))
 
             return hessp
 
@@ -7026,7 +7025,6 @@ class Fitter:
                     xval,
                     self.earlyStopping,
                     snapshotter=snapshotter,
-                    expand=expand if reduce_frozen else None,
                     stall_rel_tol=self.stallRelTol,
                 )
                 try:
@@ -7045,10 +7043,10 @@ class Fitter:
                             native_grad_closure,
                             native_hessp(),
                             native_set_point,
-                            restrict(xval),
+                            floating.restrict(xval),
                             gtol=sci_opts.get("gtol", 0.0),
                             maxiter=sci_opts.get("maxiter"),
-                            callback=cb,
+                            callback=floating.callback(cb),
                         )
                     elif self.minimizer_method == "tf-trust-krylov":
                         res = minimize_trust_krylov(
@@ -7056,10 +7054,10 @@ class Fitter:
                             native_grad_closure,
                             native_hessp(),
                             native_set_point,
-                            restrict(xval),
+                            floating.restrict(xval),
                             gtol=sci_opts.get("gtol", 0.0),
                             maxiter=sci_opts.get("maxiter"),
-                            callback=cb,
+                            callback=floating.callback(cb),
                         )
                     else:
                         with (

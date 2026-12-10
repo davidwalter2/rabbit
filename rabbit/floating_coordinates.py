@@ -6,7 +6,7 @@ import tensorflow as tf
 
 
 class FloatingCoordinates:
-    """A dense-Hessian minimizer's coordinates: the floating parameters only.
+    """An unconstrained minimizer's coordinates: the floating parameters only.
 
     A frozen parameter is held by tf.stop_gradient alone, so its gradient
     entry and its Hessian row and column are exactly zero while the loss
@@ -44,6 +44,16 @@ class FloatingCoordinates:
             return y
         out = self.anchor.copy()
         out[self.idx] = y
+        return out
+
+    def embed_direction(self, v):
+        """Lift an HVP direction to full coordinates, with zeros on frozen entries."""
+        if self.idx is None:
+            return v
+        if tf.is_tensor(v):
+            return tf.scatter_nd(self.idx[:, None], v, [len(self.anchor)])
+        out = np.zeros_like(self.anchor)
+        out[self.idx] = v
         return out
 
     def restrict(self, v):
