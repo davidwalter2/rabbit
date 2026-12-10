@@ -760,6 +760,11 @@ _SHARDED_SAFE = {
     # unchanged: with --nDevices 2 the fit results are identical with and
     # without it
     "significance",
+    # a sum over CANDIDATES at get_x(), with no bin axis to shard: the sharded
+    # loss evaluates the same terms in its global (unsharded) part, so the
+    # value the driver subtracts from nllvalreduced for the saturated chi2 is
+    # the same number the fit minimised, however many devices it ran on
+    "_compute_unbinned_nll",
 }
 
 

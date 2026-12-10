@@ -13,6 +13,7 @@ from wums import logging
 from rabbit import external_likelihood, io_tools
 from rabbit import preconditioner as precond
 from rabbit import tfhelpers as tfh
+from rabbit import unbinned as unbinned_terms_mod
 from rabbit.bbstat.bbstat import BinByBinStat
 from rabbit.blinding import Blinding
 from rabbit.callbacks import (
@@ -235,6 +236,9 @@ class Fitter:
         # whether the last fit() ended under a non-identity preconditioner:
         # scipy's norms (trust-constr's optimality) are then in its frame
         self._fit_preconditioned = False
+        # kept so init_fit_parms can read the unbinned chunk options, which
+        # only become relevant once the terms exist
+        self._fit_options = options
         self.hvp_method = getattr(options, "hvpMethod", "revrev")
         hvp_batch = getattr(options, "hvpBatch", None)
         # Only an explicit --hvpBatch makes the single-device fit assemble its
@@ -293,15 +297,16 @@ class Fitter:
             no_xla.append(
                 f"external likelihood term(s) {csr_terms} store their Hessian sparse"
             )
+        if getattr(self.indata, "unbinned_terms", None):
+            no_xla.append("unbinned likelihood terms need chunked candidate evaluation")
         self.jit_compile = _jit_opt != "off" and not no_xla
         if _jit_opt != "off" and no_xla:
             why = (
-                f"{' and '.join(no_xla)}; XLA has no kernel for the sparse (CSR) "
-                "matmul ops used there, so jit_compile will be disabled"
+                f"{' and '.join(no_xla)}; jit_compile will be disabled"
             )
             if _jit_opt == "on":
                 logger.warning(f"--jitCompile=on requested but {why}.")
-            elif not self.indata.sparse:
+            elif csr_terms and not self.indata.sparse:
                 # A sparse tensor runs without jit by design; a dense one
                 # losing it to an external term is not obvious.
                 logger.info(
@@ -797,6 +802,86 @@ class Fitter:
         # parameter layout.
         self.mcstat_M = self._build_mcstat_M()
 
+        # Unbinned likelihood terms (per-candidate -sum log L contributions).
+        # The term objects are built by FitInputData (they own large constant
+        # tensors); here only their parameter names are resolved against the
+        # fit parameter vector. See rabbit.unbinned.
+        # chunk size and loop mode, from the CLI, before the terms are wired:
+        # both are pure evaluation knobs (the objective is a sum over
+        # candidates and does not depend on how it is partitioned), so they
+        # belong to the fit, not to the card.
+        raw_unbinned = getattr(self.indata, "unbinned_terms", []) or []
+        want_chunk = int(getattr(self._fit_options, "unbinnedChunk", 0) or 0)
+        want_mode = getattr(self._fit_options, "unbinnedChunkMode", "graph")
+        # The coefficient DOMAINS of the fluctuation form, also from the CLI.
+        # Unlike the chunking these DO change the model, so they are not
+        # defaults: they exist so the bound can be scanned -- the way
+        # `corr_coeff_max = 0.08` was scanned -- without rebuilding a card that
+        # is tens of GB. `None` leaves whatever the card declared.
+        want_a_max = getattr(self._fit_options, "unbinnedCorrAMax", None)
+        want_coeff_max = getattr(self._fit_options, "unbinnedCorrCoeffMax", None)
+        # WHICH FORM the two corrections are applied in. At a DELTA kernel the
+        # residual form is exact and positive by construction, and the
+        # fluctuation form is a first-order Fourier-space truncation of the
+        # same thing -- a computational device valid only where the correction
+        # is small. Where it is not, the modelled density can go negative and
+        # `log` of it takes the whole NLL, gradient and Hessian non-finite; that
+        # is what killed the phase-2 full-card fit at its own start point. So
+        # "auto" puts every delta-kernel term in the residual form and leaves
+        # wide-kernel terms (the Z, where `delta` is NOT the fluctuation) in the
+        # fluctuation form, which is the treatment there.
+        want_form = getattr(self._fit_options, "unbinnedDeltaKernelForm", "auto")
+        for term in raw_unbinned:
+            if want_form != "off" and hasattr(term, "set_corr_form"):
+                kern = getattr(term, "kernel", None)
+                is_delta = getattr(kern, "kind", None) == "delta"
+                target = (
+                    ("residual" if is_delta else None)
+                    if want_form == "auto"
+                    else want_form
+                )
+                if (
+                    target is not None
+                    and target != term.corr_form
+                    and getattr(term, "vpow", None) is None
+                ):
+                    before = term.corr_form
+                    term.set_corr_form(target)
+                    logger.info(
+                        f"unbinned term '{term.name}': kernel is "
+                        f"'{getattr(kern, 'kind', '?')}', so the corrections "
+                        f"move from the {before} form to the {target} form -- "
+                        "exact there, and not a first-order truncation that "
+                        "can go negative"
+                    )
+            if (want_a_max is not None or want_coeff_max is not None) and hasattr(
+                term, "set_corr_bounds"
+            ):
+                term.set_corr_bounds(a_max=want_a_max, coeff_max=want_coeff_max)
+                logger.info(
+                    f"unbinned term '{term.name}': coefficient domains set "
+                    f"from the CLI to corr_a_max={term.corr_a_max:g}, "
+                    f"corr_coeff_max={term.corr_coeff_max:g}"
+                )
+            if want_chunk:
+                term.rechunk(want_chunk)
+            if want_mode == "eager":
+                term.chunk_mode = "eager"
+            elif not term.graph_chunkable:
+                logger.warning(
+                    f"unbinned term '{term.name}' cannot use the graph chunk "
+                    "loop (its per-chunk slicing needs a python chunk index); "
+                    "it will build the whole sample's tape."
+                )
+            logger.info(
+                f"unbinned term '{term.name}': {term.n} candidates in "
+                f"{term.nchunk} chunk(s) of {term.chunk}, {term.chunk_mode} loop"
+            )
+        self.unbinned_terms = unbinned_terms_mod.build_tf_unbinned_terms(
+            raw_unbinned,
+            self.parms,
+        )
+
         # for freezing parameters
         self.frozen_params = []
         self.frozen_params_mask = tf.Variable(
@@ -811,13 +896,23 @@ class Fitter:
         # quadratic-solver path; the user is responsible for ensuring the
         # resulting Gaussian step is meaningful (e.g. via an outer iteration
         # that re-anchors the linearization point).
+        # An unbinned term is never quadratic in the parameters, so the
+        # single-Cholesky-step shortcut below would return a Gaussian step
+        # from the starting point rather than the minimum.
         self.is_linear = self.force_linear or (
             (self.chisqFit or self.covarianceFit)
             and self.param_model.is_linear
             and self.indata.symmetric_tensor
             and self.indata.systematic_type == "normal"
             and self.bbstat.is_linear
+            and not self.unbinned_terms
         )
+        if self.force_linear and self.unbinned_terms:
+            logger.warning(
+                "--forceLinear with unbinned likelihood terms: the unbinned "
+                "NLL is not quadratic, so the single Gaussian step is only a "
+                "linearization of it around the current point."
+            )
         if self.force_linear:
             logger.info(
                 "--forceLinear set: solving by a single Gaussian (Cholesky / "
@@ -3719,6 +3814,130 @@ class Fitter:
             cov = tf.tensor_scatter_nd_update(self.cov, coords, updates)
         return edmval, cov
 
+    def _floating_block(self, grad, hess):
+        """``(grad, hess)`` restricted to the parameters that are floating.
+
+        A frozen parameter contributes an exactly zero row and column to the
+        Hessian (``get_x`` stop-gradients it), so the full matrix is singular
+        as soon as anything is frozen. :meth:`edmval_cov` has always masked
+        them; the ``--diagnostics`` line did not, and solved the singular
+        system instead -- "Input matrix is not invertible", which the fitter
+        reports as "Minimizer raised" and turns into a failed fit.
+        """
+        if not len(self.frozen_params):
+            return grad, hess
+        sub = tf.gather(grad, self.floating_indices, axis=0)
+        subh = tf.gather(hess, self.floating_indices, axis=0)
+        subh = tf.gather(subh, self.floating_indices, axis=1)
+        return sub, subh
+
+    def hess_for_minimizer(self, hess):
+        """The Hessian with the FROZEN directions made non-singular.
+
+        `get_x` stop-gradients a frozen parameter, so its row and column of the
+        Hessian are exactly zero -- and handing a singular matrix to a
+        trust-region subproblem is handing it the "hard case" on every single
+        iteration. `trust-exact` then never returns an interior Newton step,
+        so `hits_boundary` is False, so the trust radius never doubles, and the
+        fit converges LINEARLY: measured on `z_n300k` with four parameters
+        frozen, the EDM fell 16495 -> 210 in five iterations and then moved
+        about 1 % per iteration for the next twenty-five. `--precondition` does
+        not help, because a singular block cannot be whitened.
+
+        Putting 1 on the frozen diagonal is EXACT, not a regularisation: the
+        frozen gradient components are zero, so the subproblem's solution has
+        `p_frozen = -0/1 = 0` for any positive value there, exactly as it did
+        with the zero row. All it changes is that the matrix is invertible, so
+        the solver sees an ordinary problem of the floating dimension.
+        """
+        self.warn_unconstrained(hess)
+        if not len(self.frozen_params):
+            return hess
+        # ONLY the frozen entries. A parameter that is floating but that no
+        # term constrains has a zero row for a PHYSICS reason, and it must
+        # stay singular so the fit fails loudly rather than quietly returning
+        # a number for a direction the data does not determine.
+        mask = tf.cast(self.frozen_params_mask, hess.dtype)
+        return hess + tf.linalg.diag(mask)
+
+    def warn_unconstrained(self, hess, rtol=1e-12):
+        """Name the FLOATING parameters no term constrains, once.
+
+        A zero Hessian row on a floating parameter means nothing in the
+        likelihood depends on it -- a material group no candidate touches, a
+        mode outside the acceptance. The subproblem is then singular for a
+        physics reason, and the honest outcome is to say which parameter it is
+        and let the fit fail, not to regularise it into a number. (This is
+        why :meth:`hess_for_minimizer` adds its unit diagonal on the FROZEN
+        entries only.)
+
+        THE TEST IS ON THE WHOLE ROW, NOT THE DIAGONAL. "Nothing in the
+        likelihood depends on it" means the parameter's entire Hessian row
+        vanishes, and that is scale-free. Testing the DIAGONAL against the
+        global maximum is not: on a card that mixes an external quadratic term
+        with unbinned mass terms the curvatures differ by twelve orders of
+        magnitude -- measured, a hit-chi2 block at 7.12e13 against `m_Z` at
+        0.0608 -- so every mass parameter falls below `rtol * max(diag)` and is
+        reported as unconstrained while its error is a perfectly sensible
+        5.78 MeV. A parameter that IS unconstrained has a zero row as well as a
+        zero diagonal, so the row test keeps every true positive (a material
+        group no candidate touches is blind to every term at once) and drops
+        the worst of the block-scale false positives: on the joint card `m_Z`
+        goes from a diagonal of 0.0608 (below the 71.2 threshold) to a row
+        maximum of ~2e4 (five orders above it), because the mass term couples
+        it to the field modes.
+
+        NOT a complete fix. A whole BLOCK whose curvature sits below
+        `rtol * max|H|` is still flagged -- the `K(m)` shapes are the candidate
+        on this card -- because the threshold is still global. The complete
+        answer is a per-block scale: group the parameters by which term
+        declares them (`Fitter` knows, from the unbinned and external terms'
+        `param_names`) and compare each row against the largest entry in its
+        OWN group. That is left for the rabbit branch; the row test is the part
+        that removes the false positive actually observed.
+        """
+        if getattr(self, "_warned_unconstrained", False):
+            return
+        self._warned_unconstrained = True
+        try:
+            h = np.abs(np.asarray(hess))
+            d = np.abs(np.asarray(tf.linalg.diag_part(hess)))
+        except Exception:  # pragma: no cover - diagnostics only
+            return
+        scale = h.max()
+        if not np.isfinite(scale) or scale <= 0:
+            return
+        free = np.ones(d.shape, dtype=bool)
+        if len(self.frozen_params):
+            free = ~np.asarray(self.frozen_params_mask)
+        # the whole row, not the diagonal: see the note above
+        rowmax = h.max(axis=1)
+        bad = np.where(free & (rowmax < rtol * scale))[0]
+        if not bad.size:
+            return
+        names = np.asarray(self.parms).astype(str)
+        logger.warning(
+            f"{bad.size} floating parameter(s) have an essentially zero "
+            f"Hessian ROW (largest entry {rowmax[bad].max():.3g}, diagonal "
+            f"{d[bad].max():.3g}, against a scale of "
+            f"{scale:.3g}): {list(names[bad][:12])}"
+            + (" ..." if bad.size > 12 else "")
+            + ". Nothing in the likelihood constrains them, so the "
+            "trust-region subproblem is singular. Freeze them or give them a "
+            "prior; this is NOT the frozen-parameter case and is deliberately "
+            "not regularised away."
+        )
+
+    def log_diagnostics(self, grad, hess):
+        """Condition number and EDM of the CURRENT point, for --diagnostics."""
+        subgrad, subhess = self._floating_block(grad, hess)
+        try:
+            logger.info(f"  - Condition number: {tfh.cond_number(subhess)}")
+            logger.info(f"  - edmval: {tfh.edmval(subgrad, subhess)}")
+        except Exception as ex:  # pragma: no cover - diagnostics only
+            # a diagnostic must never be able to fail a fit
+            logger.warning(f"  - diagnostics unavailable at this point: {ex}")
+
     def edmval_cov_rows_hessfree(
         self, grad, row_indices, rtol=1e-10, maxiter=None, hessp=None
     ):
@@ -5322,6 +5541,16 @@ class Fitter:
         log-normalization is gated on ``full_nll``. External terms are stored
         expanded, so the centering constant has to be added back explicitly.
         See :mod:`rabbit.external_likelihood`.
+
+        Evaluated at the *effective* parameter vector ``get_x()`` (not the raw
+        ``self.x``), like :meth:`_compute_lc` and :meth:`_compute_unbinned_nll`:
+        the ``stop_gradient`` that ``get_x`` applies to frozen entries is what
+        makes a frozen parameter actually frozen in a likelihood or contour
+        scan. With ``self.x`` an external term kept pulling on a scanned
+        parameter, which matters as soon as a parameter is shared between an
+        external term and something else (e.g. a global calibration parameter
+        appearing both in a quadratic hit-chi2 term and in an unbinned mass
+        term).
         """
         if not self.external_terms:
             return None
@@ -5329,6 +5558,28 @@ class Fitter:
         return external_likelihood.compute_external_nll(
             self.external_terms, x, self.indata.dtype, full_nll=full_nll
         )
+
+    def _compute_unbinned_nll(self, full_nll=False, x=None):
+        """Sum of the unbinned likelihood terms' contributions.
+
+        Each term contributes ``- sum_i log L_i`` over its own candidates,
+        evaluated at the *effective* parameter vector ``get_x()`` (not the raw
+        ``self.x``) so that frozen parameters really are frozen -- likelihood
+        scans and contour scans rely on the ``stop_gradient`` that ``get_x``
+        applies. See :mod:`rabbit.unbinned`.
+        """
+        if not self.unbinned_terms:
+            return None
+
+        def one(point):
+            return unbinned_terms_mod.compute_unbinned_nll(
+                self.unbinned_terms, point, self.indata.dtype, full_nll=full_nll
+            )
+
+        points = self.get_x(x)
+        if points.shape.rank == 1:
+            return one(points)
+        return tf.map_fn(one, tf.transpose(points), fn_output_signature=self.indata.dtype)
 
     def _mcstat_terms_in_nll(self):
         """Whether the NLL carries MC-stat de-biasing terms: the cross-fit
@@ -5359,6 +5610,9 @@ class Fitter:
         for t in rest:
             if t is not None:
                 l = l + t
+        lunb = self._compute_unbinned_nll(full_nll=full_nll, x=x)
+        if lunb is not None:
+            l = l + lunb
         return l
 
     def _compute_nll(self, profile=True, full_nll=False):
@@ -5472,6 +5726,11 @@ class Fitter:
         # "auto"/"on"/"off" collapsed against the sparse tensor and the
         # sparse external Hessians), so this body just reads it.
         jit = self.jit_compile
+        if self.unbinned_terms:
+            # The vectorized Jacobian keeps one copy of the candidate tape
+            # per parameter. Assemble the dense Hessian one HVP at a time.
+            self.hessian_from_hvp = True
+            self.hvp_batch = 1
         # the kept set of the other de-biasing setting is now stale
         self._mcstat_tf_standby = None
 
@@ -5493,6 +5752,19 @@ class Fitter:
         self._scalar_hessian_fns = {}
         # tf.autodiff.ForwardAccumulator does not support tangent
         # propagation through SparseMatrixMatMul (no JVP rule for the
+        # An unbinned term hides its candidate loop behind a
+        # `tf.custom_gradient` (see rabbit.unbinned): the value is a
+        # tf.while_loop, its VJP is the gradient loop and the gradient's VJP is
+        # the HVP loop. That is exactly the revrev contract. Forward mode is a
+        # different mechanism -- ForwardAccumulator does not go through a
+        # registered VJP -- so fwdrev would come back wrong or zero here.
+        if getattr(self, "unbinned_terms", None) and self.hvp_method == "fwdrev":
+            logger.warning(
+                "fwdrev HVP is not supported with unbinned likelihood terms "
+                "(their candidate loop is hidden behind a tf.custom_gradient, "
+                "which forward mode does not traverse); falling back to revrev."
+            )
+            self.hvp_method = "revrev"
         # CSR variant), so the fwdrev HVP cannot be used in sparse mode,
         # nor with an external term whose Hessian is stored sparse (also
         # contracted with it). Fall back to revrev with a warning.
@@ -6174,6 +6446,7 @@ class Fitter:
             val, grad, hess = self.loss_val_grad_hess()
             if self.diagnostics:
                 log_diagnostics(grad, hess)
+            self.warn_unconstrained(hess)
             return floating.restrict_hess(pc.hess_to_internal(hess.__array__()))
 
         # Native (TF) minimizer counterparts of the callbacks above. Same
@@ -6191,6 +6464,7 @@ class Fitter:
             val, grad, hess = self.loss_val_grad_hess()
             if self.diagnostics:
                 log_diagnostics(grad, hess)
+            self.warn_unconstrained(hess)
             if pc.enabled:
                 grad = tf.constant(pc.grad_to_internal(grad.__array__()))
                 hess = tf.constant(pc.hess_to_internal(hess.__array__()))
@@ -6374,6 +6648,7 @@ class Fitter:
                     xval,
                     self.earlyStopping,
                     snapshotter=snapshotter,
+                    expand=expand if reduce_frozen else None,
                     stall_rel_tol=self.stallRelTol,
                 )
                 try:
@@ -6392,7 +6667,7 @@ class Fitter:
                             native_grad_closure,
                             native_hessp(),
                             native_set_point,
-                            xval,
+                            restrict(xval),
                             gtol=sci_opts.get("gtol", 0.0),
                             maxiter=sci_opts.get("maxiter"),
                             callback=cb,
@@ -6403,7 +6678,7 @@ class Fitter:
                             native_grad_closure,
                             native_hessp(),
                             native_set_point,
-                            xval,
+                            restrict(xval),
                             gtol=sci_opts.get("gtol", 0.0),
                             maxiter=sci_opts.get("maxiter"),
                             callback=cb,
