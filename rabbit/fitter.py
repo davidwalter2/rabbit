@@ -5915,9 +5915,11 @@ class Fitter:
         points = self.get_x(x)
         if points.shape.rank == 1:
             return one(points)
-        return tf.map_fn(
-            one, tf.transpose(points), fn_output_signature=self.indata.dtype
-        )
+        # A candidate term has a custom derivative around its own chunked
+        # while_loop. A second map/while around that graph loses the captured
+        # tensors when differentiating it. Trace an independent scalar call
+        # for each concrete fit point; the batch wrappers specialize by width.
+        return tf.stack([one(point) for point in tf.unstack(points, axis=1)])
 
     def _mcstat_terms_in_nll(self):
         """Whether the NLL carries MC-stat de-biasing terms: the cross-fit
@@ -6137,7 +6139,9 @@ class Fitter:
         # for a dense tensor with 190 parameters), and runs slower than
         # without XLA afterwards; a minimizer changes them on every call.
         self._batched_tf_fns = {
-            name: tf.function(fn, jit_compile=False, reduce_retracing=True)
+            name: tf.function(
+                fn, jit_compile=False, reduce_retracing=not self.unbinned_terms
+            )
             for name, fn in (
                 ("val", self._val),
                 ("val_grad", self._val_grad),
@@ -6362,6 +6366,8 @@ class Fitter:
                 p = tf.broadcast_to(p[:, None], tf.shape(x))
             return self._val_grad_hessp_revrev(p, x, data, x0, beta0, profile)[2]
 
+        if self.unbinned_terms:
+            return tf.stack([one(direction) for direction in tf.unstack(P)])
         return tf.vectorized_map(one, P)
 
     def hessian_from_hvps(self, block=None, batch=None, profile=True):
