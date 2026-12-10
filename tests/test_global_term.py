@@ -462,6 +462,23 @@ def test_mass_only(tmpdir):
     return ok
 
 
+def test_unbinned_and_external_gradients_in_a_batch(tmp_path):
+    toy = Toy(n=15)
+    card, models = toy.write_card(str(tmp_path / "batch.hdf5"))
+    f = make_fitter(card, models)
+    anchor = f.x.numpy()
+    shifted = anchor.copy()
+    shifted[np.where(f.parms.astype(str) == "theta0")[0][0]] += 0.05
+    points = np.stack([anchor, shifted], axis=1)
+    vals, grads = f.loss_val_grad_batched(points)
+    np.testing.assert_array_equal(f.x.numpy(), anchor)
+    for i, point in enumerate(points.T):
+        f.x.assign(point)
+        val, grad = f.loss_val_grad()
+        np.testing.assert_allclose(vals[i], val, rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(grads[:, i], grad, rtol=1e-8, atol=1e-8)
+
+
 # ---------------------------------------------------------------------------
 # 3. the joint fit
 # ---------------------------------------------------------------------------

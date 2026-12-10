@@ -306,9 +306,7 @@ class Fitter:
             no_xla.append("unbinned likelihood terms need chunked candidate evaluation")
         self.jit_compile = _jit_opt != "off" and not no_xla
         if _jit_opt != "off" and no_xla:
-            why = (
-                f"{' and '.join(no_xla)}; jit_compile will be disabled"
-            )
+            why = f"{' and '.join(no_xla)}; jit_compile will be disabled"
             if _jit_opt == "on":
                 logger.warning(f"--jitCompile=on requested but {why}.")
             elif csr_terms and not self.indata.sparse:
@@ -5886,15 +5884,9 @@ class Fitter:
         expanded, so the centering constant has to be added back explicitly.
         See :mod:`rabbit.external_likelihood`.
 
-        Evaluated at the *effective* parameter vector ``get_x()`` (not the raw
-        ``self.x``), like :meth:`_compute_lc` and :meth:`_compute_unbinned_nll`:
-        the ``stop_gradient`` that ``get_x`` applies to frozen entries is what
-        makes a frozen parameter actually frozen in a likelihood or contour
-        scan. With ``self.x`` an external term kept pulling on a scanned
-        parameter, which matters as soon as a parameter is shared between an
-        external term and something else (e.g. a global calibration parameter
-        appearing both in a quadratic hit-chi2 term and in an unbinned mass
-        term).
+        External quadratic terms are defined in raw fit coordinates, with
+        gradients stopped on frozen entries. This retains the stored
+        linearization point while keeping scanned parameters fixed.
         """
         if not self.external_terms:
             return None
@@ -5923,7 +5915,9 @@ class Fitter:
         points = self.get_x(x)
         if points.shape.rank == 1:
             return one(points)
-        return tf.map_fn(one, tf.transpose(points), fn_output_signature=self.indata.dtype)
+        return tf.map_fn(
+            one, tf.transpose(points), fn_output_signature=self.indata.dtype
+        )
 
     def _mcstat_terms_in_nll(self):
         """Whether the NLL carries MC-stat de-biasing terms: the cross-fit
@@ -6875,7 +6869,9 @@ class Fitter:
                 apply_T, apply_TT = transforms
 
                 def hessp(v):
-                    _, _, hp = self.loss_val_grad_hessp(apply_T(floating.embed_direction(v)))
+                    _, _, hp = self.loss_val_grad_hessp(
+                        apply_T(floating.embed_direction(v))
+                    )
                     return floating.restrict(apply_TT(hp))
 
             return hessp
