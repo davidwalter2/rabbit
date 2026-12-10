@@ -885,6 +885,12 @@ class Fitter:
             self.parms,
         )
 
+        if self.unbinned_terms:
+            # The vectorized Jacobian keeps one copy of the candidate tape
+            # per parameter. Assemble the dense Hessian one HVP at a time.
+            self.hessian_from_hvp = True
+            self.hvp_batch = 1
+
         # for freezing parameters
         self.frozen_params = []
         self.frozen_params_mask = tf.Variable(
@@ -6066,11 +6072,6 @@ class Fitter:
         # "auto"/"on"/"off" collapsed against the sparse tensor and the
         # sparse external Hessians), so this body just reads it.
         jit = self.jit_compile
-        if self.unbinned_terms:
-            # The vectorized Jacobian keeps one copy of the candidate tape
-            # per parameter. Assemble the dense Hessian one HVP at a time.
-            self.hessian_from_hvp = True
-            self.hvp_batch = 1
         # the kept set of the other de-biasing setting is now stale
         self._mcstat_tf_standby = None
 

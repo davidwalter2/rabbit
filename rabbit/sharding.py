@@ -387,22 +387,6 @@ class MultiDeviceFitter(Fitter):
                 "Multi-device fits (--nDevices > 1) are not supported in "
                 "sparse mode."
             )
-        if getattr(self, "unbinned_terms", None):
-            # An unbinned term is a sum over CANDIDATES; the shard views here
-            # slice the bins axis and carry no candidate axis at all, so there
-            # is nothing for `shard_edges` to cut. They are evaluated in the
-            # global (unsharded) term instead, which is correct but puts their
-            # per-candidate tensors -- the largest arrays in such a fit -- on
-            # one device. Sharding them needs a `ShardUnbinnedView`: a
-            # contiguous candidate range with the term's per-candidate tensors
-            # `tf.identity`-copied onto the shard's device, one tape per shard
-            # on a device-local x, and the partials added like everything else.
-            logger.warning(
-                f"{len(self.unbinned_terms)} unbinned term(s) are evaluated on "
-                f"{self.shards[0].device if self.shards else 'the first device'} "
-                "rather than sharded: the shard views partition bins, and an "
-                "unbinned term has candidates instead."
-            )
         if (
             self.bbstat.enabled
             and self.bbstat.binByBinStatMode == "full"
@@ -439,6 +423,13 @@ class MultiDeviceFitter(Fitter):
             )
 
         devices = select_devices(self.n_devices)
+        if self.unbinned_terms:
+            # Only histogram bins are partitioned. Each candidate must
+            # contribute exactly once to the global likelihood and its HVP.
+            logger.warning(
+                f"{len(self.unbinned_terms)} unbinned term(s) are evaluated on "
+                f"{devices[0]} in the global likelihood."
+            )
         edges = shard_edges(self.indata.nbins, self.n_devices)
         logger.info(
             f"Sharding {self.indata.nbins} bins over {self.n_devices} "
@@ -1051,11 +1042,16 @@ class MultiDeviceFitter(Fitter):
                         )
                     )
             with tf.device(self.shards[0].device):
-                parts.append(
-                    tf.vectorized_map(
-                        lambda p: self._global_graph_fns[2](tf.identity(x0), p)[2], P
-                    )
-                )
+
+                def global_hvp(p):
+                    return self._global_graph_fns[2](tf.identity(x0), p)[2]
+
+                if self.unbinned_terms:
+                    # The candidate loop has its own custom derivative.
+                    # Keep explicit batches of directions out of a pfor.
+                    parts.append(tf.stack([global_hvp(p) for p in tf.unstack(P)]))
+                else:
+                    parts.append(tf.vectorized_map(global_hvp, P))
             return tf.add_n([tf.identity(x) for x in parts])
 
         self._hessp_batch_sharded = _loss_val_grad_hessp_batch

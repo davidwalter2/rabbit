@@ -267,9 +267,11 @@ class Toy:
             "is_poi": np.zeros(len(names), dtype=np.int64),
         }
 
-    def write_card(self, path, with_ext=True, with_mass=True):
+    def write_card(self, path, with_ext=True, with_mass=True, extra_channel=False):
         writer = tensorwriter.TensorWriter()
         writer.add_dummy_channel(name="toy_dummy")
+        if extra_channel:
+            writer.add_dummy_channel(name="toy_sideband")
         declared = []
         if with_mass:
             term = self.build_term()
@@ -345,9 +347,9 @@ class Options:
 
 
 def make_fitter(filename, models, **opts):
-    indata = inputdata.FitInputData(filename)
+    indata = inputdata.FitInputData(filename, host_memory=opts.get("nDevices", 1) > 1)
     pm = load_models(models, indata)
-    f = fitter.Fitter(indata, pm, Options(**opts))
+    f = fitter.make_fitter(indata, pm, Options(**opts))
     f.set_nobs(f.indata.data_obs)
     return f
 
@@ -477,6 +479,25 @@ def test_unbinned_and_external_gradients_in_a_batch(tmp_path):
         val, grad = f.loss_val_grad()
         np.testing.assert_allclose(vals[i], val, rtol=1e-9, atol=1e-9)
         np.testing.assert_allclose(grads[:, i], grad, rtol=1e-8, atol=1e-8)
+
+
+def test_sharded_candidate_term_matches_single_device(tmp_path):
+    toy = Toy(n=15)
+    card, models = toy.write_card(str(tmp_path / "shards.hdf5"), extra_channel=True)
+    single, sharded = [
+        make_fitter(card, models, nDevices=n, freezeParameters=["theta0"])
+        for n in (1, 2)
+    ]
+    x = single.x.numpy() + 0.03
+    p = tf.constant(np.linspace(-0.2, 0.2, len(x)), dtype=single.x.dtype)
+    single.x.assign(x)
+    sharded.x.assign(x)
+    ref = single.loss_val_grad_hessp(p)
+    got = sharded.loss_val_grad_hessp(p)
+    for actual, expected in zip(got, ref):
+        np.testing.assert_allclose(actual, expected, rtol=1e-8, atol=1e-9)
+    _, _, hess = sharded.loss_val_grad_hess()
+    np.testing.assert_allclose(hess.numpy() @ p.numpy(), ref[2], rtol=1e-8, atol=1e-9)
 
 
 # ---------------------------------------------------------------------------
