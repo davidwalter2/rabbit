@@ -253,6 +253,7 @@ class Fitter:
         self.hessian_from_hvp = hvp_batch is not None
         # `or 256` would turn an explicit 0 into the default; test None
         self.hvp_batch = 256 if hvp_batch is None else int(hvp_batch)
+        self.use_direct_hessian = not getattr(options, "noDirectHessian", False)
         # Optional parameter preconditioning (see rabbit/preconditioner.py).
         # getattr so callers that build options objects by hand keep working.
         # Parameter snapshots (see rabbit/snapshot.py). Everything the fit has
@@ -1168,6 +1169,7 @@ class Fitter:
         if not self.blinding.enabled:
             return
         self.blinding._arm(blind)
+        self._cached_fit_hess = None
         if not blind:
             return
 
@@ -1491,6 +1493,7 @@ class Fitter:
                 parms=self.parms,
             )
         self._regularizers_armed = True
+        self._cached_fit_hess = None
         # The hard constraints resolve their positions by name too, so every
         # site that re-arms after a layout change (defaultassign, the saturated
         # test's re-init) covers them as well.
@@ -6109,6 +6112,9 @@ class Fitter:
         jit = self.jit_compile
         # the kept set of the other de-biasing setting is now stale
         self._mcstat_tf_standby = None
+        # parameter layout or model may have changed (e.g. init_fit_parms)
+        self._direct_hessian = None
+        self._cached_fit_hess = None
 
         self.loss_val = tf.function(jit_compile=jit)(self._val)
         self.loss_val_grad = tf.function(jit_compile=jit)(self._val_grad)
@@ -6272,9 +6278,20 @@ class Fitter:
             self.nobs.numpy().tobytes(),
             self.varnobs.numpy().tobytes() if self.varnobs is not None else b"",
             self.x0.numpy().tobytes(),
+            self.tau.numpy().tobytes(),
             self.bbstat.beta0.numpy().tobytes() if self.bbstat.enabled else b"",
             self.mcstat_asimov_g0.numpy().tobytes() if asimov_on else b"",
             self.mcstat_asimov_x0.numpy().tobytes() if asimov_on else b"",
+            (
+                self.blinding.offsets_poi_add.numpy().tobytes()
+                if self.blinding.enabled and self.blinding.offsets_poi_add is not None
+                else b""
+            ),
+            (
+                self.blinding.offsets_theta.numpy().tobytes()
+                if self.blinding.enabled and self.blinding.offsets_theta is not None
+                else b""
+            ),
         )
 
     def loss_val_grad_hess(self, profile=True):
