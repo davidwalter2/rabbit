@@ -9,7 +9,11 @@ import numpy as np
 import pytest
 from scipy.stats import norm
 
-from rabbit import io_tools, tensorwriter
+from rabbit import fitter, inputdata, io_tools, tensorwriter, unbinned
+from rabbit.param_models.helpers import load_model
+
+from .test_chisq_data_variances import _driver
+from .test_sparse_fit import make_options
 
 
 def _limits(
@@ -276,3 +280,47 @@ def test_empty_signal_coupled_by_background_normalization(
             _limits(*args, **options)
         reason = error.value.stderr.strip().splitlines()[-1]
         assert "sig1" in reason and "bkg_norm" in reason, reason
+
+
+def test_empty_signal_with_a_shared_candidate_likelihood(tmp_path):
+    # The binned templates share an empty bin. The candidate likelihood
+    # constrains its signal and the scanned parameter through its mean and
+    # width. The signal's slope at zero changes sign as the width is varied.
+    writer = tensorwriter.TensorWriter()
+    writer.add_channel([hist.axis.Integer(0, 2, name="bin")], "ch0")
+    writer.add_data(np.array([0.0, 23.0]), "ch0")
+    writer.add_process(np.array([4.0, 20.0]), "bkg", "ch0")
+    writer.add_process(np.array([6.0, 0.0]), "alpha", "ch0", signal=True)
+    writer.add_process(np.array([2.0, 3.0]), "k", "ch0", signal=True)
+    candidates = dict(
+        sigma=np.full(16, 0.025),
+        mobs=np.tile([-0.025, 0.025], 8) + 6 * unbinned.ALPHA_UNIT * 3.1,
+        tgrid=np.linspace(0.0, 30.0, 256),
+        vgf=np.ones(16),
+    )
+    term = unbinned.MassCFTerm(
+        "mass",
+        **candidates,
+        families=[{"name": "hit", "param": "k", "kind": "gauss"}],
+        m_ref=3.1,
+        scale_param="alpha",
+        floor="none",
+        channel="ch0",
+    )
+    writer.add_unbinned_term(term.name, term.config(), term.param_names, candidates)
+    writer.write(outfolder=str(tmp_path), outfilename="joint")
+    data = inputdata.FitInputData(str(tmp_path / "joint.hdf5"))
+    model = load_model("Mu", data, allowNegativeParam=True)
+    fit = fitter.Fitter(data, model, make_options())
+    fit.set_nobs(data.data_obs)
+    alpha, k = [list(fit.parms.astype(str)).index(name) for name in ("alpha", "k")]
+    point = fit.x.numpy()
+    point[alpha] = 0
+    for width, sign in [(0.25, -1), (1.0, 1)]:
+        point[k] = width
+        fit.x.assign(point)
+        assert sign * fit.loss_val_grad()[1].numpy()[alpha] > 0
+
+    limits = _driver("rabbit_limit")
+    assert not limits._has_monotone_empty_boundary(fit, alpha, {alpha})
+    assert limits._empty_signal_boundaries(fit, [k], None) == []

@@ -262,7 +262,7 @@ def _empty_signal_boundaries(fit, tested, mapping):
                 and np.all(signal[support[idx]] >= 0)
                 and not any(
                     idx in t["indices"].numpy()
-                    for t in fit.external_terms + fit.mcstat_terms
+                    for t in fit.external_terms + fit.mcstat_terms + fit.unbinned_terms
                 )
             )
             if (
@@ -287,9 +287,9 @@ def _has_monotone_empty_boundary(fit, idx, nonnegative):
     nonnegative template, each touched bin contributes lambda_b (or
     k*beta0*log(1 + lambda_b/k) for static gamma-lite bbstat) to the NLL, so
     dNLL/dmu_idx = sum_b s_{ib}(theta) * w_b >= 0 regardless of shared POIs or
-    nuisances, provided no prior, external term, regularizer, or debiasing term
-    acts on mu_idx and bin means stay nonnegative (checked at the best fit and
-    at every scan point by valid_limit_means()).
+    nuisances, provided no prior, external or unbinned likelihood term,
+    regularizer, or debiasing term acts on mu_idx and bin means stay
+    nonnegative (checked by valid_limit_means() at the fit and scan points).
     """
     if (
         type(fit.param_model) is not Mu
@@ -305,7 +305,10 @@ def _has_monotone_empty_boundary(fit, idx, nonnegative):
         return False
     if len(fit.regularizers) > 0 or fit.mcstat_debias_active:
         return False
-    if any(idx in t["indices"].numpy() for t in fit.external_terms + fit.mcstat_terms):
+    if any(
+        idx in term["indices"].numpy()
+        for term in fit.external_terms + fit.mcstat_terms + fit.unbinned_terms
+    ):
         return False
     if fit.bbstat.enabled and not (
         fit.bbstat.binByBinStatMode == "lite"
@@ -361,7 +364,7 @@ def _check_empty_bin_independence(fit, pinned, support, nonnegative, tested, map
                 f"Empty-bin signal {names[idx]} shares nuisance parameters with other bins: {', '.join(names[sorted(shared)])}"
             )
         block = local | {idx}
-        for term in fit.external_terms + fit.mcstat_terms:
+        for term in fit.external_terms + fit.mcstat_terms + fit.unbinned_terms:
             linked = set(term["indices"].numpy()).intersection(fit.floating_indices)
             if block & linked and linked - block:
                 raise ValueError(
