@@ -1128,7 +1128,7 @@ class Fitter:
         start point each give the other away.
         """
         try:
-            val = float(self._compute_loss().numpy())
+            val = float(self.loss_val().numpy())
         except Exception as exc:
             raise RuntimeError(
                 "The blinded starting point is outside the range this model can "
@@ -1979,7 +1979,7 @@ class Fitter:
     def hess_meat(self):
         """Dense Hessian of _compute_nll_meat (batched under --hvpBatch)."""
         dh = self._get_direct_hessian()
-        if dh is not None:
+        if dh is not None and hasattr(dh, "hessian_meat"):
             return dh.hessian_meat()
         return self._scalar_hessian("meat", self._compute_nll_meat)
 
@@ -3014,7 +3014,7 @@ class Fitter:
         of an [nbins] output costs one backward pass per bin, i.e. O(nbins^2)).
         """
         dh = self._get_direct_hessian()
-        if dh is not None:
+        if dh is not None and hasattr(dh, "fisher"):
             return tf.cast(dh.fisher(debiased=debiased), hess_obj.dtype)
         shift = self._scalar_hessian(
             f"gn_shift_{debiased}", lambda: self._gn_shift(debiased)
@@ -6896,8 +6896,12 @@ class Fitter:
                 log_diagnostics(grad, hess)
             self.warn_unconstrained(hess)
             if pc.enabled:
-                grad = tf.constant(pc.grad_to_internal(grad.__array__()))
-                hess = tf.constant(pc.hess_to_internal(hess.__array__()))
+                tf_gh = pc.tf_hess_transforms()
+                if tf_gh is not None:
+                    grad, hess = tf_gh(grad, hess)
+                else:
+                    grad = tf.constant(pc.grad_to_internal(grad.__array__()))
+                    hess = tf.constant(pc.hess_to_internal(hess.__array__()))
             return float(val), floating.restrict(grad), floating.restrict_hess(hess)
 
         def native_grad_closure(yval):
