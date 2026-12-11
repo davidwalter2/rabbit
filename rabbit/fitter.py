@@ -232,6 +232,18 @@ class Fitter:
         # trust-constr + --constraints only: how to start a fit whose starting
         # point is a previous minimum (rabbit.constraints.warm_start)
         self.minimizer_warm_start = getattr(options, "minimizerWarmStart", "auto")
+        # Optional two-stage Gauss-Newton warm start before exact-Hessian polish
+        self.gn_warm_start = bool(getattr(options, "gnWarmStart", False))
+        self.gn_warm_start_gtol = float(getattr(options, "gnWarmStartGtol", 1e-1))
+        self.gn_warm_start_maxiter = int(getattr(options, "gnWarmStartMaxiter", 150))
+        if not np.isfinite(self.gn_warm_start_gtol) or self.gn_warm_start_gtol < 0.0:
+            raise ValueError(
+                f"--gnWarmStartGtol must be finite and >= 0, got {self.gn_warm_start_gtol}"
+            )
+        if self.gn_warm_start_maxiter <= 0:
+            raise ValueError(
+                f"--gnWarmStartMaxiter must be >= 1, got {self.gn_warm_start_maxiter}"
+            )
         # what the last fit() did about it; None = a plain (cold) start
         self._warm_start_info = None
         self._warm_barrier = tc_warm.WARM_INITIAL_BARRIER
@@ -6326,6 +6338,21 @@ class Fitter:
         )
         return val, grad, hess
 
+    def _loss_val_grad_gn_hess(self, profile=True):
+        """Exact value and gradient with the PSD Gauss-Newton Hessian approximation."""
+        dh = self._get_direct_hessian()
+        if dh is None:
+            raise RuntimeError(
+                "Gauss-Newton warm start requires the direct analytical Hessian builder"
+            )
+        val, grad = (
+            self.loss_val_grad()
+            if profile
+            else self._loss_val_grad_profile(profile=False)
+        )
+        hess = dh.hessian(profile=profile, gauss_newton=True)
+        return val, grad, hess
+
     @tf.function
     def _loss_val_grad_hess_jacobian(self, profile=True):
         return self._val_grad_hess(profile=profile)
@@ -6870,10 +6897,14 @@ class Fitter:
             logger.info(f"  - Condition number: {tfh.cond_number(hess)}")
             logger.info(f"  - edmval: {tfh.edmval(grad, hess)}")
 
-        def scipy_hess(yval):
+        def scipy_hess(yval, gauss_newton=False):
             pc = pc_cell[0]
             self.x.assign(pc.to_physical(floating.embed(yval)))
-            val, grad, hess = self.loss_val_grad_hess()
+            val, grad, hess = (
+                self._loss_val_grad_gn_hess()
+                if gauss_newton
+                else self.loss_val_grad_hess()
+            )
             if self.diagnostics:
                 log_diagnostics(grad, hess)
             self.warn_unconstrained(hess)
@@ -6888,10 +6919,14 @@ class Fitter:
             self.x.assign(pc.to_physical(floating.embed(yval)))
             return float(self.loss_val())
 
-        def native_closure(yval):
+        def native_closure(yval, gauss_newton=False):
             pc = pc_cell[0]
             self.x.assign(pc.to_physical(floating.embed(yval)))
-            val, grad, hess = self.loss_val_grad_hess()
+            val, grad, hess = (
+                self._loss_val_grad_gn_hess()
+                if gauss_newton
+                else self.loss_val_grad_hess()
+            )
             if self.diagnostics:
                 log_diagnostics(grad, hess)
             self.warn_unconstrained(hess)
@@ -7079,6 +7114,128 @@ class Fitter:
         snapshotter.update(xval)
 
         with snapshot_on_signal(snapshotter):
+            if self.gn_warm_start:
+                warned = self.__dict__.setdefault("_gn_warm_start_warned", set())
+                if self.minimizer_method not in DENSE_HESSIAN_METHODS:
+                    wkey = ("method", self.minimizer_method)
+                    if wkey not in warned:
+                        warned.add(wkey)
+                        logger.warning(
+                            f"--gnWarmStart applies only to dense-Hessian methods "
+                            f"({', '.join(DENSE_HESSIAN_METHODS)}); ignoring for "
+                            f"--minimizerMethod {self.minimizer_method}."
+                        )
+                elif self._get_direct_hessian() is None:
+                    wkey = ("builder", type(self.param_model).__name__)
+                    if wkey not in warned:
+                        warned.add(wkey)
+                        logger.warning(
+                            "--gnWarmStart requires the direct analytical Hessian "
+                            "builder, which is unavailable for this model; "
+                            "proceeding directly with the exact minimizer."
+                        )
+                elif floating.restrict(xval).size == 0:
+                    logger.debug(
+                        "[minimize] skipping Gauss-Newton warm start: "
+                        "no floating parameters"
+                    )
+                else:
+                    cb_gn = None
+                    _t_gn = time.perf_counter()
+                    try:
+                        self.x.assign(pc_cell[0].to_physical(xval))
+                        v0_gn, g0_gn = self.loss_val_grad()
+                        g0_int = (
+                            pc_cell[0].grad_to_internal(g0_gn.__array__())
+                            if pc_cell[0].enabled
+                            else g0_gn.__array__()
+                        )
+                        g0_norm = float(np.linalg.norm(floating.restrict(g0_int)))
+                        if g0_norm < self.gn_warm_start_gtol:
+                            logger.debug(
+                                f"[minimize] skipping Gauss-Newton warm start: "
+                                f"initial ||g|| = {g0_norm:.3e} < {self.gn_warm_start_gtol:.3e}"
+                            )
+                        else:
+                            gn_maxiter = self.gn_warm_start_maxiter
+                            if sci_opts.get("maxiter") is not None:
+                                gn_maxiter = min(gn_maxiter, int(sci_opts["maxiter"]))
+                            cb_gn = FitterCallback(
+                                xval,
+                                self.earlyStopping,
+                                snapshotter=snapshotter,
+                                stall_rel_tol=self.stallRelTol,
+                            )
+                            _t_gn = time.perf_counter()
+                            logger.info(
+                                f"[minimize] starting Gauss-Newton warm start "
+                                f"(loss={float(v0_gn):.6f}, ||g||={g0_norm:.3e}, "
+                                f"gtol={self.gn_warm_start_gtol:.3e}, maxiter={gn_maxiter})"
+                            )
+                            if self.minimizer_method == "tf-trust-exact":
+                                res_gn = minimize_trust_exact(
+                                    native_loss,
+                                    lambda y: native_closure(y, gauss_newton=True),
+                                    floating.restrict(xval),
+                                    gtol=self.gn_warm_start_gtol,
+                                    maxiter=gn_maxiter,
+                                    callback=floating.callback(cb_gn),
+                                )
+                            else:
+                                res_gn = scipy.optimize.minimize(
+                                    scipy_loss,
+                                    floating.restrict(xval),
+                                    method=self.minimizer_method,
+                                    jac=True,
+                                    hess=lambda y: scipy_hess(y, gauss_newton=True),
+                                    tol=0.0,
+                                    callback=floating.callback(cb_gn),
+                                    options={
+                                        "gtol": self.gn_warm_start_gtol,
+                                        "maxiter": gn_maxiter,
+                                    },
+                                )
+                            xval = floating.embed(res_gn["x"])
+                            gn_nit = res_gn.nit
+                            gn_fun = float(res_gn.fun)
+                            gn_ok = bool(getattr(res_gn, "success", True))
+                            gn_status = getattr(res_gn, "status", None)
+                            gn_msg = getattr(res_gn, "message", "")
+                            res_gn.pop("_final_hess_state", None)
+                            del res_gn
+                            gn_normal_end = (
+                                gn_ok
+                                or gn_status == 1
+                                or (gn_status == 2 and self.gn_warm_start_gtol == 0.0)
+                            )
+                            if gn_normal_end:
+                                logger.info(
+                                    f"[minimize] Gauss-Newton warm start finished in "
+                                    f"{time.perf_counter() - _t_gn:.1f} s "
+                                    f"({gn_nit} iters, loss {float(v0_gn):.6f} -> "
+                                    f"{gn_fun:.6f}); switching to exact Hessian."
+                                )
+                            else:
+                                logger.warning(
+                                    f"[minimize] Gauss-Newton warm start ended unsuccessfully "
+                                    f"(status={gn_status}, {gn_msg!r}) after "
+                                    f"{time.perf_counter() - _t_gn:.1f} s "
+                                    f"({gn_nit} iters, loss {float(v0_gn):.6f} -> "
+                                    f"{gn_fun:.6f}); switching to exact Hessian."
+                                )
+                    except Exception as ex:
+                        if cb_gn is not None:
+                            xval = cb_gn.xval
+                        logger.warning(
+                            f"[minimize] Gauss-Newton warm start failed after "
+                            f"{time.perf_counter() - _t_gn:.1f} s ({ex}); "
+                            "falling back to exact Hessian."
+                        )
+                    self.x.assign(pc_cell[0].to_physical(xval))
+                    if cb_gn is not None:
+                        snapshotter.update(xval)
+                        callback = merge_callbacks(callback, cb_gn)
+
             while True:
                 cb = FitterCallback(
                     xval,
