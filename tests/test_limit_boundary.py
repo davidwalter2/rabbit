@@ -9,10 +9,11 @@ import numpy as np
 import pytest
 from scipy.stats import norm
 
-from rabbit import fitter, inputdata, io_tools, tensorwriter, unbinned
+from rabbit import fitter, inputdata, io_tools, tensorwriter
 from rabbit.param_models.helpers import load_model
 
 from .test_chisq_data_variances import _driver
+from .test_global_term import make_counts_and_mass_card
 from .test_sparse_fit import make_options
 
 
@@ -286,30 +287,13 @@ def test_empty_signal_with_a_shared_candidate_likelihood(tmp_path):
     # The binned templates share an empty bin. The candidate likelihood
     # constrains its signal and the scanned parameter through its mean and
     # width. The signal's slope at zero changes sign as the width is varied.
-    writer = tensorwriter.TensorWriter()
-    writer.add_channel([hist.axis.Integer(0, 2, name="bin")], "ch0")
-    writer.add_data(np.array([0.0, 23.0]), "ch0")
-    writer.add_process(np.array([4.0, 20.0]), "bkg", "ch0")
-    writer.add_process(np.array([6.0, 0.0]), "alpha", "ch0", signal=True)
-    writer.add_process(np.array([2.0, 3.0]), "k", "ch0", signal=True)
-    candidates = dict(
-        sigma=np.full(16, 0.025),
-        mobs=np.tile([-0.025, 0.025], 8) + 6 * unbinned.ALPHA_UNIT * 3.1,
-        tgrid=np.linspace(0.0, 30.0, 256),
-        vgf=np.ones(16),
+    path = make_counts_and_mass_card(
+        tmp_path,
+        [0.0, 23.0],
+        {"bkg": [4.0, 20.0], "alpha": [6.0, 0.0], "k": [2.0, 3.0]},
+        mass_shift=6.0,
     )
-    term = unbinned.MassCFTerm(
-        "mass",
-        **candidates,
-        families=[{"name": "hit", "param": "k", "kind": "gauss"}],
-        m_ref=3.1,
-        scale_param="alpha",
-        floor="none",
-        channel="ch0",
-    )
-    writer.add_unbinned_term(term.name, term.config(), term.param_names, candidates)
-    writer.write(outfolder=str(tmp_path), outfilename="joint")
-    data = inputdata.FitInputData(str(tmp_path / "joint.hdf5"))
+    data = inputdata.FitInputData(path)
     model = load_model("Mu", data, allowNegativeParam=True)
     fit = fitter.Fitter(data, model, make_options())
     fit.set_nobs(data.data_obs)

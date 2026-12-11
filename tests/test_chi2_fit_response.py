@@ -27,6 +27,7 @@ from rabbit.param_models.helpers import load_models
 from rabbit.tfhelpers import edmval_cov
 from tests.test_chi2_rank import make_abcd_tensor
 from tests.test_external_term import make_hess_hist
+from tests.test_global_term import make_counts_and_mass_card
 from tests.test_sparse_fit import make_options, make_test_tensor
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
@@ -524,3 +525,18 @@ def test_squared_poi_boundary_minimum_and_guards(tmp_path):
     chi2_frz, ndf_frz = postfit_chi2(f2_frz)
     assert ndf_2 == ndf_frz == 2
     np.testing.assert_allclose(chi2_2, chi2_frz, rtol=1e-6)
+
+
+def test_squared_boundary_with_candidate_information(tmp_path):
+    # The downward fluctuation pins alpha at zero. The candidates constrain k,
+    # so the residual in the second bin still fluctuates after k is fitted.
+    path = make_counts_and_mass_card(
+        tmp_path,
+        [5.0, 23.0],
+        {"bkg": [10.0, 20.0], "alpha": [1.0, 0.0], "k": [0.0, 3.0]},
+        mass_shift=0.0,
+    )
+    f = with_covariance(fit(path, noBinByBinStat=True))
+    chi2, ndf = postfit_chi2(f)
+    assert ndf == 2
+    np.testing.assert_allclose((chi2, ndf), propagated_chi2(f))

@@ -60,6 +60,33 @@ TMAX = 30.0
 # ---------------------------------------------------------------------------
 # the toy problem
 # ---------------------------------------------------------------------------
+def make_counts_and_mass_card(tmp_path, observed, templates, mass_shift):
+    """Two count bins and Gaussian candidates with shared mean and width parameters."""
+    writer = tensorwriter.TensorWriter()
+    writer.add_channel([hist.axis.Integer(0, 2, name="bin")], "ch0")
+    writer.add_data(np.asarray(observed), "ch0")
+    for name, template in templates.items():
+        writer.add_process(np.asarray(template), name, "ch0", signal=name != "bkg")
+    candidates = dict(
+        sigma=np.full(16, 0.025),
+        mobs=np.tile([-0.025, 0.025], 8) + mass_shift * unbinned.ALPHA_UNIT * 3.1,
+        tgrid=np.linspace(0.0, 30.0, 256),
+        vgf=np.ones(16),
+    )
+    term = unbinned.MassCFTerm(
+        "mass",
+        **candidates,
+        families=[{"name": "hit", "param": "k", "kind": "gauss"}],
+        m_ref=3.1,
+        scale_param="alpha",
+        floor="none",
+        channel="ch0",
+    )
+    writer.add_unbinned_term(term.name, term.config(), term.param_names, candidates)
+    writer.write(outfolder=str(tmp_path), outfilename="joint")
+    return str(tmp_path / "joint.hdf5")
+
+
 class Toy:
     """Random but reproducible joint problem, plus its analytic solution.
 

@@ -5319,6 +5319,8 @@ class Fitter:
             return "regularization"
         if len(self.external_terms):
             return "external likelihood terms"
+        if self.unbinned_terms:
+            return "unbinned likelihood terms"
         if self.mcstat_debias_active or self._mcstat_terms_in_nll():
             return "MC-stat de-biasing"
         if self.postfit_faces is not None:
@@ -5592,8 +5594,8 @@ class Fitter:
 
         Postfit (profile), the covariance is the fit's response to its inputs
         (_fit_response_covariance). Where that response is not a projection --
-        regularization or external likelihood terms (curvature without a
-        fluctuating input), the MC-stat de-biased estimator (whose minimum is
+        regularization, external or unbinned likelihood terms (curvature
+        outside the modeled inputs), the MC-stat de-biased estimator (whose minimum is
         not one of the ordinary likelihood) and active constraint faces (a
         restricted response) -- it is propagated through the fit's covariance,
         whose rank then also counts the directions the fit absorbs.
