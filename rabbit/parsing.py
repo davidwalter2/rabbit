@@ -509,6 +509,15 @@ def common_parser():
         "checked against.",
     )
     parser.add_argument(
+        "--hessianPacking",
+        choices=["off", "compact", "channel"],
+        default="off",
+        help="Pack structurally nonzero rows and columns for large symmetric "
+        "log-normal direct Hessians. compact keeps a single product per process. "
+        "channel also considers separate products by channel. Both modes can "
+        "change summation order and the minimum reached in nonconvex fits.",
+    )
+    parser.add_argument(
         "--noDirectHessian",
         action="store_true",
         default=False,
