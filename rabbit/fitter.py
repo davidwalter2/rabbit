@@ -926,6 +926,7 @@ class Fitter:
             and self.param_model.is_linear
             and self.indata.symmetric_tensor
             and self.indata.systematic_type == "normal"
+            and not getattr(self.indata, "measured_response", None)
             and self.bbstat.is_linear
             and not self.unbinned_terms
         )
@@ -2786,15 +2787,17 @@ class Fitter:
             )
             if not full:
                 nexp = nexp[:, : self.indata.nbins]
-            if not return_norm:
-                return nexp
-            shape = [nbinsfull, self.indata.nproc]
-            normcentral = tf.stack(
-                [tf.scatter_nd(idx, vals[i], shape) for i in range(vals.shape[0])]
-            )
-            if not full:
-                normcentral = normcentral[:, : self.indata.nbins]
-            return nexp, normcentral
+            normcentral = None
+            if return_norm:
+                shape = [nbinsfull, self.indata.nproc]
+                normcentral = tf.stack(
+                    [tf.scatter_nd(idx, vals[i], shape) for i in range(vals.shape[0])]
+                )
+                if not full:
+                    normcentral = normcentral[:, : self.indata.nbins]
+            if getattr(self.indata, "measured_response", None):
+                nexp, normcentral = self._apply_fold_response(theta, mthetaalpha, nexp, normcentral, add_scale)
+            return (nexp, normcentral) if return_norm else nexp
 
         rnorm = self.param_model.compute(all_params, full)
         if full or self.indata.nbinsmasked == 0:
@@ -2827,9 +2830,20 @@ class Fitter:
             if self.rnorm_init is not None:
                 logsnorm = logsnorm * self.rnorm_init[:nbins]
             normcentral = norm * rnorm + add_scale * logsnorm
-        if return_norm:
-            return tf.reduce_sum(normcentral, axis=-1), normcentral
-        return tf.reduce_sum(normcentral, axis=-1)
+        nexp = tf.reduce_sum(normcentral, axis=-1)
+        if getattr(self.indata, "measured_response", None):
+            nexp, normcentral = self._apply_fold_response(
+                theta, mthetaalpha, nexp, normcentral if return_norm else None, 1.0 if halves else 1.0/k
+            )
+        return (nexp, normcentral) if return_norm else nexp
+
+    def _apply_fold_response(self, theta, interpolation, total, detail, add_scale):
+        # Each raw fold carries 1/k of a shared additive response derivative.
+        total, detail = self.indata.measured_response.apply(
+            theta[:, None], interpolation, tf.transpose(total),
+            tf.transpose(detail, [1, 2, 0]) if detail is not None else None, add_scale
+        )
+        return tf.transpose(total), tf.transpose(detail, [2, 0, 1]) if detail is not None else None
 
     def _profiled_half_terms(self, profile=True):
         """[(n_h, beta_h)] for the two rescaled halves, each with its own
@@ -5080,6 +5094,10 @@ class Fitter:
 
             nexpcentral = tf.reduce_sum(normcentral, axis=1)
 
+        if getattr(self.indata, "measured_response", None):
+            nexpcentral, normcentral = self.indata.measured_response.apply(
+                theta, mthetaalpha, nexpcentral, normcentral
+            )
         return nexpcentral, normcentral
 
     def _compute_yields_with_beta(
