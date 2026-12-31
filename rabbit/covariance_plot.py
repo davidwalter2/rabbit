@@ -28,7 +28,8 @@ def draw_matrix(
         variance = np.diag(matrix)
         std_dev = np.sqrt(np.where(variance > 0, variance, np.nan))
         matrix = matrix / np.outer(std_dev, std_dev)
-        heatmap_options.update(vmin=-1, vmax=1)
+        heatmap_options.setdefault("vmin", -1)
+        heatmap_options.setdefault("vmax", 1)
     if ticklabels is not None:
         heatmap_options.update(xticklabels=ticklabels, yticklabels=ticklabels)
     heatmap_options.setdefault("linewidths", 0.5)

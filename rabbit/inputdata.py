@@ -172,7 +172,10 @@ class FitInputData:
             if "hmeasured_response" in f:
                 from rabbit.measured_response import MeasuredResponse
 
-                self.measured_response = MeasuredResponse(f["hmeasured_response"], self)
+                response = MeasuredResponse(f["hmeasured_response"], self)
+                # Empty optional groups leave the standard fitting paths available.
+                if response.exposure is not None or response.products:
+                    self.measured_response = response
 
             if "hsumw2" in f.keys():
                 self.sumw = maketensor(f["hsumw"])

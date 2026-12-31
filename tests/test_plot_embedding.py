@@ -23,10 +23,16 @@ def test_covariance_panel():
         with np.errstate(divide="raise", invalid="raise"):
             assert (
                 draw_matrix(
-                    ax, h, correlation=True, cbar=False, ticklabels=list("abcd")
+                    ax,
+                    h,
+                    correlation=True,
+                    cbar=False,
+                    ticklabels=list("abcd"),
+                    vmin=-0.75,
                 )
                 is ax
             )
+        assert ax.collections[0].get_clim() == (-0.75, 1.0)
         image = ax.collections[0].get_array().reshape(4, 4)
         assert image[0, 1] == pytest.approx(0.5)
         assert np.all(image.mask[-1]) and np.all(image.mask[:, -1])

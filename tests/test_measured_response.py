@@ -176,14 +176,24 @@ def test_shared_response_on_replicas(tmp_path, k, sparse, split):
     np.testing.assert_allclose(total.numpy().mean(0), f._compute_yields_noBBB()[0])
 
 
-def test_response_shards_and_curvature(tmp_path):
+def test_empty_response_is_a_noop(tmp_path):
+    path, _ = _response_card(tmp_path, exposure_only=True)
+    with h5py.File(path, "r+") as card:
+        card["hmeasured_response"].attrs.clear()
+    assert inputdata.FitInputData(path).measured_response is None
+
+
+@pytest.mark.parametrize("model", ["Ones", "Mu"])
+def test_response_shards_and_curvature(tmp_path, model):
     path, _ = _response_card(tmp_path)
     results = []
     for n in (1, 2):
         data = inputdata.FitInputData(path, host_memory=n > 1)
         fit = fitter.make_fitter(
             data,
-            load_model("Ones", data),
+            load_model(
+                model, data, **({"expectSignal": [("S", 2.0)]} if model == "Mu" else {})
+            ),
             make_options(nDevices=n, noBinByBinStat=True),
             do_blinding=False,
         )
