@@ -3,6 +3,7 @@
 import hist
 import numpy as np
 import pytest
+import tensorflow as tf
 
 from rabbit.tensorwriter import TensorWriter
 from tests.mcstat_helpers import (
@@ -11,6 +12,7 @@ from tests.mcstat_helpers import (
     _hist1d,
     _set_param,
     _write,
+    leave_one_out,
     make_folded_syst_toy,
 )
 
@@ -37,6 +39,40 @@ def make_one_fold_variation_toy(path, k=2, sparse=False):
     return _write(tw, path, f"onefold_k{k}_{'sp' if sparse else 'de'}.hdf5")
 
 
+def test_bound_of_the_replica_deviations(tmp_path):
+    """The bounded deviations of k = 2, d = x / (1 + x^2 / kappa^2) of each half's
+    own x, and of k > 2: one common factor 1 / (1 + s^2 / kappa^2) for the
+    replicas of a template, s^2 = (k-1)/k sum_r x_r^2, so that deviations that
+    add up to zero still do. Their size s is at most kappa / 2 (taper) or kappa
+    (tanh)."""
+    kappa = 0.5
+    rng = np.random.default_rng(2)
+    for form in FORMS:
+        for k in (2, 4):
+            f = _fold_fitter(
+                make_one_fold_variation_toy(tmp_path, k=k),
+                tmp_path,
+                *BOUND,
+                "--mcStatFoldBoundForm",
+                form,
+                *NO_SHARING,
+            )
+            x = rng.normal(size=(k, 3, 40)) * np.logspace(-3, 2, 40)
+            x -= x.mean(0)
+            s = np.abs(x) if k == 2 else np.sqrt((k - 1) / k * np.sum(x**2, 0))[None]
+            if form == "taper":
+                ref = x / (1 + (s / kappa) ** 2)
+            else:
+                ref = x * kappa / s * np.tanh(s / kappa)
+            d = np.asarray(f._bound_fold_deviation(tf.constant(x)))
+            np.testing.assert_allclose(d, ref, rtol=1e-12)
+            np.testing.assert_allclose(d.sum(0), 0.0, atol=1e-12)
+            size = np.sqrt((k - 1) / k * np.sum(d**2, 0))
+            assert size.max() <= (0.5 if form == "taper" else 1.0) * kappa * (1 + 1e-9)
+            # slope 1 at zero
+            assert np.abs(d[..., 0] / x[..., 0] - 1).max() < 1e-3
+
+
 FORMS = ["taper", "tanh"]
 # the bound alone, without the shared-logk fallback for noisy templates (the
 # one-fold toy's fold deviation norm, ~0.2, is above the threshold of 0.1)
@@ -45,14 +81,15 @@ NO_SHARING = ("--mcStatFoldMaxDeviation", "0")
 BOUND = ("--mcStatFoldBound", "0.5")
 
 
+@pytest.mark.parametrize("k", [2, 4])
 @pytest.mark.parametrize("form", FORMS)
 @pytest.mark.parametrize("sparse", [False, True], ids=["dense", "sparse"])
-def test_fold_bound_leaves_the_nominal_point_unchanged(sparse, form, tmp_path):
+def test_fold_bound_leaves_the_nominal_point_unchanged(sparse, form, k, tmp_path):
     """Both bounds have value 0, slope 1 and curvature 0 at x = 0: the de-biased
-    loss, gradient and Hessian at the nominal point (where every fold deviation x
+    loss, gradient and Hessian at the nominal point (where every deviation x
     vanishes) are those of the unbounded objective, i.e. the noise-floor
     subtraction is untouched."""
-    fn = make_folded_syst_toy(tmp_path, k=2, sparse=sparse, split=True)
+    fn = make_folded_syst_toy(tmp_path, k=k, sparse=sparse, split=True)
     bound = ("--mcStatFoldBound", "0.5", "--mcStatFoldBoundForm", form)
     got = _fold_fitter(fn, tmp_path, *bound).loss_val_grad_hess()
     ref = _fold_fitter(fn, tmp_path, "--mcStatFoldBound", "0").loss_val_grad_hess()
@@ -61,56 +98,64 @@ def test_fold_bound_leaves_the_nominal_point_unchanged(sparse, form, tmp_path):
 
 
 def _fold_log_ratios(f):
-    """log of (fold prediction / fold nominal) over (full prediction / full
-    nominal) per (fold, bin, process): the bounded deviation d of each fold."""
+    """log of (replica prediction / replica nominal) over (full prediction / full
+    nominal) per (replica, bin, process): the bounded deviation d of each
+    replica."""
     _, norm_full = f._compute_yields_noBBB(full=False, compute_norm=True)
-    _, norm_folds = f._compute_fold_yields(halves=False, return_norm=True)
-    nominal_folds = np.asarray(f.indata.norm_folds)[:, : f.indata.nbins]
+    _, norm_r = f._compute_replica_yields(return_norm=True)
+    nominal_r = np.asarray(f.norm_replicas)[:, : f.indata.nbins]
     nominal = np.asarray(f.indata.norm)[: f.indata.nbins]
-    ratio = (np.asarray(norm_folds) / nominal_folds) / (
-        np.asarray(norm_full) / nominal
-    )[None]
+    ratio = (np.asarray(norm_r) / nominal_r) / (np.asarray(norm_full) / nominal)[None]
     return np.log(ratio)
 
 
+@pytest.mark.parametrize("k", [2, 4])
 @pytest.mark.parametrize(
     "form, bound, dmax",
     [("taper", 0.5, 0.25), ("tanh", 0.5, 0.5), ("taper", 0.0, None)],
     ids=["taper", "tanh", "unbounded"],
 )
-def test_fold_bound_keeps_each_fold_near_the_full_template(form, bound, dmax, tmp_path):
-    """Far along the systematic each fold's template stays within e^(+-dmax) of
-    the full-sample variation (dmax = kappa/2 for the taper, kappa for tanh);
-    unbounded, fold 0 runs ahead by e^(x)."""
-    fn = make_one_fold_variation_toy(tmp_path)
+def test_fold_bound_keeps_each_replica_near_the_full_template(
+    form, bound, dmax, k, tmp_path
+):
+    """Far along the systematic the deviations of the replicas from the
+    full-sample variation have a size of at most dmax (kappa/2 for the taper,
+    kappa for tanh; for k = 2 the size of each half's own deviation); unbounded,
+    the replicas that have fold 0 run ahead by e^x."""
+    fn = make_one_fold_variation_toy(tmp_path, k=k)
     args = ("--mcStatFoldBound", str(bound), "--mcStatFoldBoundForm", form)
     f = _fold_fitter(fn, tmp_path, *args, *NO_SHARING)
     _set_param(f, "onefold", 30.0)
     d = _fold_log_ratios(f)
+    size = np.abs(d) if k == 2 else np.sqrt((k - 1) / k * np.sum(d**2, axis=0))
     if dmax is None:
-        assert np.abs(d).max() > 1.0
+        assert size.max() > 1.0
     else:
-        assert np.abs(d).max() <= dmax * (1 + 1e-9)
+        assert 0.1 * dmax < size.max() <= dmax * (1 + 1e-9)
 
 
-def test_fold_taper_hands_the_fold_back_to_the_full_template(tmp_path):
+@pytest.mark.parametrize("k", [2, 4])
+def test_fold_taper_hands_the_replica_back_to_the_full_template(k, tmp_path):
     """The taper returns to the shared logk for |x| >> kappa: very far along the
-    systematic the folds follow the full-sample variation, d ~ kappa^2 / x, so
+    systematic the replicas follow the full-sample variation, d ~ kappa^2 / x, so
     the objective there is that of a shared systematic, with no gain for the
     fit."""
     f = _fold_fitter(
-        make_one_fold_variation_toy(tmp_path), tmp_path, *BOUND, *NO_SHARING
+        make_one_fold_variation_toy(tmp_path, k=k), tmp_path, *BOUND, *NO_SHARING
     )
-    _set_param(f, "onefold", 1000.0)  # |x| ~ 400 kappa in every bin
+    # size of x ~ 400 kappa for k = 2, ~ 200 kappa for k = 4, in every bin
+    _set_param(f, "onefold", 1000.0)
     assert np.abs(_fold_log_ratios(f)).max() < 0.01 * 0.5
 
 
+@pytest.mark.parametrize("k, far", [(2, 30.0), (4, 60.0)])
 @pytest.mark.parametrize("form", FORMS)
-def test_fold_bound_keeps_the_objective_bounded(form, tmp_path):
+def test_fold_bound_keeps_the_objective_bounded(form, k, far, tmp_path):
     """The one-fold variation drives the unbounded jackknife objective to -inf
-    along the systematic (the half that carries it outgrows the full template:
-    turnover at theta ~ 8 here); bounded it rises like an ordinary likelihood."""
-    fn = make_one_fold_variation_toy(tmp_path)
+    along the systematic (the replicas that have the fold outgrow the full
+    template: turnover at theta ~ 8 for two folds, later for more); bounded it
+    rises like an ordinary likelihood."""
+    fn = make_one_fold_variation_toy(tmp_path, k=k)
     for bound in (0.5, 0.0):
         f = _fold_fitter(
             fn,
@@ -123,7 +168,7 @@ def test_fold_bound_keeps_the_objective_bounded(form, tmp_path):
             *NO_SHARING,
         )
         losses = []
-        for theta in (0.0, 10.0, 30.0):
+        for theta in (0.0, 10.0, far):
             _set_param(f, "onefold", theta)
             losses.append(float(f.loss_val_grad()[0]))
         if bound > 0:
@@ -132,18 +177,19 @@ def test_fold_bound_keeps_the_objective_bounded(form, tmp_path):
             assert losses[2] < losses[0] - 1e6, losses
 
 
+@pytest.mark.parametrize("k", [2, 4])
 @pytest.mark.parametrize("form", FORMS)
-def test_fold_bound_dense_equals_sparse(form, tmp_path):
-    """The bound acts on the dense per-fold logk and on the sparse per-fold delta
-    alike: the same fold predictions where it is active."""
+def test_fold_bound_dense_equals_sparse(form, k, tmp_path):
+    """The bound acts on the dense split logk and on the sparse delta alike: the
+    same replica predictions where it is active."""
     preds = []
     for sparse in (False, True):
-        fn = make_one_fold_variation_toy(tmp_path, sparse=sparse)
+        fn = make_one_fold_variation_toy(tmp_path, k=k, sparse=sparse)
         f = _fold_fitter(
             fn, tmp_path, *BOUND, "--mcStatFoldBoundForm", form, *NO_SHARING
         )
         _set_param(f, "onefold", 30.0)
-        preds.append(np.asarray(f._compute_fold_yields(halves=False)))
+        preds.append(np.asarray(f._compute_replica_yields()))
     np.testing.assert_allclose(preds[1], preds[0], rtol=1e-10)
 
 
@@ -213,8 +259,8 @@ def test_fold_templates_below_the_threshold_are_untouched(tmp_path):
 
 
 def test_noisy_fold_templates_dense_equals_sparse(tmp_path):
-    """The shared logk is given in dense (per-fold logk) and sparse (per-fold
-    delta) storage alike: the same fold predictions."""
+    """The shared logk is given in dense (split logk) and sparse (delta) storage
+    alike: the same replica predictions."""
     preds = []
     for sparse in (False, True):
         f = _fold_fitter(
@@ -226,8 +272,46 @@ def test_noisy_fold_templates_dense_equals_sparse(tmp_path):
         )
         _set_param(f, "onefold", 30.0)
         _set_param(f, "tilt", 3.0)
-        preds.append(np.asarray(f._compute_fold_yields(halves=False)))
+        preds.append(np.asarray(f._compute_replica_yields()))
     np.testing.assert_allclose(preds[1], preds[0], rtol=1e-10)
+
+
+@pytest.mark.parametrize("sparse", [False, True], ids=["dense", "sparse"])
+@pytest.mark.parametrize("k", [2, 3, 8])
+def test_fold_deviation_norm_measures_the_full_template_for_any_k(k, sparse, tmp_path):
+    """The fold deviation norm is sqrt(k-1) times the largest over the replicas of
+    |logk_r - logk| (L2 over the systematics). The factor makes it an estimate of
+    the MC-stat uncertainty of the full-sample logk for any number of folds: for
+    folds of equal nominal N / k whose relative variations differ from their mean
+    by delta_f it is max_f |delta_f| / sqrt(k-1) to first order, and delta_f has
+    k - 1 times the variance of the full variation. A threshold just below it
+    flags the template, one just above does not."""
+    rng = np.random.default_rng(23)
+    folds = np.full((k, 1), 4000.0 / k)
+    ups = [folds * (1.02 + rng.normal(0.0, 0.01 * np.sqrt(k), (k, 1))) for _ in "ab"]
+    ax = hist.axis.Regular(1, 0.0, 1.0, name="x")
+    tw = TensorWriter(sparse=sparse)
+    tw.add_channel([ax], "ch0")
+    tw.add_data(_hist1d(ax, folds.sum(0)), "ch0")
+    tw.add_process(_fold_hist(ax, folds), "sig", "ch0", signal=True, fold_axis="mcfold")
+    for i, up in enumerate(ups):
+        tw.add_systematic(_fold_hist(ax, up), f"s{i}", "sig", "ch0", fold_axis="mcfold")
+    fn = _write(tw, tmp_path, f"deviation_norm_{k}_{int(sparse)}.hdf5")
+
+    dev = np.stack(
+        [
+            np.log(leave_one_out(up) / leave_one_out(folds))
+            - np.log(up.sum(0) / folds.sum(0))
+            for up in ups
+        ]
+    )  # [2, k, 1]
+    norm = np.sqrt(k - 1.0) * np.sqrt(np.sum(dev**2, axis=0)).max()
+    delta = np.stack([up / folds - (up / folds).mean(0) for up in ups])
+    first_order = np.sqrt(np.sum(delta**2, axis=0)).max() / np.sqrt(k - 1.0)
+    assert norm == pytest.approx(first_order / 1.02, rel=0.05)
+    for tau, flagged in ((0.999 * norm, True), (1.001 * norm, False)):
+        f = _fold_fitter(fn, tmp_path, "--mcStatFoldMaxDeviation", str(tau))
+        assert bool(np.asarray(f.mcstat_fold_shared_templates).any()) == flagged
 
 
 def make_few_event_toy(path, sparse=False, local=False):
@@ -268,8 +352,8 @@ def make_few_event_toy(path, sparse=False, local=False):
 @pytest.mark.parametrize("sparse", [False, True], ids=["dense", "sparse"])
 def test_low_kstat_templates_leave_the_fold_structure(sparse, tmp_path):
     """With --mcStatFoldMinKstat, the few-event templates get 1/k of the full
-    nominal in every fold and follow the full-sample variation: their half
-    predictions equal the full one at any parameter values. The well-measured
+    nominal in every fold and follow the full-sample variation: their replicas
+    equal the full prediction at any parameter values. The well-measured
     templates keep their folds and their own fold variations."""
     fn = make_few_event_toy(tmp_path, sparse=sparse)
     f = _fold_fitter(fn, tmp_path, "--mcStatFoldMinKstat", "10", *NO_SHARING)
@@ -286,14 +370,14 @@ def test_low_kstat_templates_leave_the_fold_structure(sparse, tmp_path):
     _set_param(f, "onefew", 2.0)
     _set_param(f, "tilt", 3.0)
     _, norm_full = f._compute_yields_noBBB(full=False, compute_norm=True)
-    _, norm_halves = f._compute_fold_yields(halves=True, return_norm=True)
+    _, norm_r = f._compute_replica_yields(return_norm=True)
     nb = f.indata.nbins
     full = np.asarray(norm_full)[:nb]
-    halves = np.asarray(norm_halves)[:, :nb]
+    norm_r = np.asarray(norm_r)[:, :nb]
     np.testing.assert_allclose(
-        halves[:, :, ifew], np.broadcast_to(full[None, :, ifew], (2, nb)), rtol=1e-12
+        norm_r[:, :, ifew], np.broadcast_to(full[None, :, ifew], (2, nb)), rtol=1e-12
     )
-    assert np.abs(halves[:, :, isig] / full[None, :, isig] - 1.0).max() > 1e-4
+    assert np.abs(norm_r[:, :, isig] / full[None, :, isig] - 1.0).max() > 1e-4
 
 
 def test_low_kstat_opt_out_keeps_the_objective_bounded(tmp_path):
@@ -321,22 +405,26 @@ def test_low_kstat_opt_out_keeps_the_objective_bounded(tmp_path):
     assert np.all(np.diff(vals["10"]) > 0.0)
 
 
-def make_additive_fold_toy(path, scale=1.0, noisy=False):
-    """'sig' with two equal folds of 50 * scale per bin and additive ('normal')
-    variations: a folded 'shift' of +2 * scale in each fold (+4 * scale in full)
-    and a shared 'shared' of +4 * scale; with `noisy` a folded 'noisy' whose
-    fold shifts differ: [+12, -4] * scale in the first bin (fold deviation 0.16
-    relative to the fold-scale nominal) and [+4, 0] * scale in the others (0.04).
-    Asimov data. Returns the filename."""
-    nb, k = 3, 2
-    folds = np.full((k, nb), 50.0 * scale)
+def make_additive_fold_toy(path, scale=1.0, noisy=False, k=2):
+    """'sig' with k equal folds of 100 / k * scale per bin and additive ('normal')
+    variations: a folded 'shift' of +4 / k * scale in each fold (+4 * scale in
+    full) and a shared 'shared' of +4 * scale; with `noisy` (k = 2) a folded
+    'noisy' whose fold shifts differ: [+12, -4] * scale in the first bin (fold
+    deviation 0.16 relative to the fold-scale nominal) and [+4, 0] * scale in the
+    others (0.04). Asimov data. Returns the filename."""
+    nb = 3
+    folds = np.full((k, nb), 100.0 / k * scale)
     ax = hist.axis.Regular(nb, 0.0, 1.0, name="x")
     tw = TensorWriter(systematic_type="normal")
     tw.add_channel([ax], "ch0")
     tw.add_data(_hist1d(ax, folds.sum(0)), "ch0")
     tw.add_process(_fold_hist(ax, folds), "sig", "ch0", signal=True, fold_axis="mcfold")
     tw.add_systematic(
-        _fold_hist(ax, folds + 2.0 * scale), "shift", "sig", "ch0", fold_axis="mcfold"
+        _fold_hist(ax, folds + 4.0 / k * scale),
+        "shift",
+        "sig",
+        "ch0",
+        fold_axis="mcfold",
     )
     tw.add_systematic(_hist1d(ax, folds.sum(0) + 4.0 * scale), "shared", "sig", "ch0")
     if noisy:
@@ -344,22 +432,23 @@ def make_additive_fold_toy(path, scale=1.0, noisy=False):
         tw.add_systematic(
             _fold_hist(ax, folds + shifts), "noisy", "sig", "ch0", fold_axis="mcfold"
         )
-    name = f"additive_folds_s{scale}{'_noisy' if noisy else ''}.hdf5"
+    name = f"additive_folds_k{k}_s{scale}{'_noisy' if noisy else ''}.hdf5"
     return _write(tw, path, name)
 
 
+@pytest.mark.parametrize("k", [2, 5])
 @pytest.mark.parametrize(
     "protection",
     [("--mcStatFoldMinKstat", "1000"), ("--mcStatFoldMaxDeviation", "0.1")],
     ids=["min-kstat", "max-deviation"],
 )
-def test_fold_protections_keep_additive_variations_at_fold_scale(protection, tmp_path):
-    """With additive (normal) systematics a variation shared across folds is 1/k
-    of the full one in each fold. Both protections hand the folds that shared
-    variation: the rescaled halves follow the full prediction (104 for a +4
-    shift of 100), not k times the shift (108). A shared systematic and a folded
-    one without fold noise are no noisy templates."""
-    f = _fold_fitter(make_additive_fold_toy(tmp_path), tmp_path, *protection)
+def test_fold_protections_keep_additive_variations_at_scale(protection, k, tmp_path):
+    """With additive (normal) systematics a variation shared across folds is
+    (k-1)/k of the full one in each leave-one-out sample. Both protections hand
+    the samples that shared variation: the rescaled replicas follow the full
+    prediction (104 for a +4 shift of 100). A shared systematic and a folded one
+    without fold noise are no noisy templates."""
+    f = _fold_fitter(make_additive_fold_toy(tmp_path, k=k), tmp_path, *protection)
     if protection[0] == "--mcStatFoldMaxDeviation":
         assert not np.asarray(f.mcstat_fold_shared_templates).any()
     else:
@@ -368,8 +457,9 @@ def test_fold_protections_keep_additive_variations_at_fold_scale(protection, tmp
         _set_param(f, "shift", 0.0)
         _set_param(f, "shared", 0.0)
         _set_param(f, syst, 1.0)
-        halves = np.asarray(f._compute_fold_yields(halves=True))
-        np.testing.assert_allclose(halves, 104.0, rtol=1e-12)
+        n_r = np.asarray(f._compute_replica_yields())
+        assert n_r.shape[0] == k
+        np.testing.assert_allclose(n_r, 104.0, rtol=1e-12)
 
 
 @pytest.mark.parametrize("scale", [1.0, 10.0])
@@ -378,25 +468,25 @@ def test_noisy_additive_fold_templates_take_the_shared_logk(scale, tmp_path):
     nominal, so the threshold means the same at any yield: the bin whose fold
     shifts deviate by 8 events on 50 (0.16) takes the shared variation, the
     others (0.04) keep their own, for 10x the yields as well. A shared
-    template's halves then follow the full prediction."""
+    template's replicas then follow the full prediction."""
     fn = make_additive_fold_toy(tmp_path, scale=scale, noisy=True)
     f = _fold_fitter(fn, tmp_path, "--mcStatFoldMaxDeviation", "0.1")
     flags = np.asarray(f.mcstat_fold_shared_templates)[: f.indata.nbins, 0]
     assert flags.tolist() == [True, False, False]
     _set_param(f, "noisy", 1.0)
-    halves = np.asarray(f._compute_fold_yields(halves=True))
+    n_r = np.asarray(f._compute_replica_yields())
     full = np.asarray(f._compute_yields_noBBB(full=False)[0])
-    np.testing.assert_allclose(halves[:, 0], full[0], rtol=1e-12)
-    assert np.abs(halves[:, 1:] - full[None, 1:]).max() > scale
+    np.testing.assert_allclose(n_r[:, 0], full[0], rtol=1e-12)
+    assert np.abs(n_r[:, 1:] - full[None, 1:]).max() > scale
 
 
 def make_unequal_additive_fold_toy(path):
     """'sig' with k = 3 unequal folds [60, 30, 10] per bin and additive
     ('normal') variations: a folded 'shift' of +3 events in total split evenly
     (fold deviation 0 from the shared variation), and a folded 'noisy' whose
-    fold shifts are [+1, +1, +1] in the first bin and [+5, -1, -1] in the
-    second (deviation (3 * 5 - 3) / 100 = 0.12 relative to the fold-scale
-    nominal).
+    fold shifts are [+1, +1, +1] in the first bin and [+7, -2, -2] in the
+    second: the replica without fold 0 has 3/2 (-4) = -6 instead of +3, a
+    deviation norm of sqrt(2) 9 / 100 = 0.127.
     Asimov data. Returns the filename."""
     nb, k = 2, 3
     folds = np.tile(np.array([[60.0], [30.0], [10.0]]), (1, nb))
@@ -408,7 +498,7 @@ def make_unequal_additive_fold_toy(path):
     tw.add_systematic(
         _fold_hist(ax, folds + 1.0), "shift", "sig", "ch0", fold_axis="mcfold"
     )
-    shifts = np.array([[1.0, 5.0], [1.0, -1.0], [1.0, -1.0]])
+    shifts = np.array([[1.0, 7.0], [1.0, -2.0], [1.0, -2.0]])
     tw.add_systematic(
         _fold_hist(ax, folds + shifts), "noisy", "sig", "ch0", fold_axis="mcfold"
     )
@@ -417,10 +507,9 @@ def make_unequal_additive_fold_toy(path):
 
 def test_noisy_additive_fold_templates_with_unequal_folds(tmp_path):
     """k = 3 and unequal folds: the additive variation split evenly is not
-    flagged, the bin whose fold shifts deviate by 0.12 of the fold-scale
-    nominal is. The variation of each rescaled half is then the full one (the
-    shared variation, 1/k of the full one per fold, sums to it), there and for
-    the evenly split variation."""
+    flagged, the bin with a deviation norm of 0.127 is. The variation of each
+    replica is then the full one (the shared variation, (k-1)/k of the full one,
+    rescaled), there and for the evenly split variation."""
     fn = make_unequal_additive_fold_toy(tmp_path)
     f = _fold_fitter(fn, tmp_path, "--mcStatFoldMaxDeviation", "0.1")
     flags = np.asarray(f.mcstat_fold_shared_templates)[: f.indata.nbins, 0]
@@ -430,9 +519,9 @@ def test_noisy_additive_fold_templates_with_unequal_folds(tmp_path):
         _set_param(f, "shift", 0.0)
         _set_param(f, "noisy", 0.0)
         _set_param(f, syst, theta)
-        halves = np.asarray(f._compute_fold_yields(halves=True))
+        n_r = np.asarray(f._compute_replica_yields())
         full = np.asarray(f._compute_yields_noBBB(full=False)[0])
-        return halves, full
+        return n_r, full
 
     h0, n0 = yields("shift", 0.0)
     for syst, bins in (("shift", [0, 1]), ("noisy", [1])):
@@ -443,17 +532,17 @@ def test_noisy_additive_fold_templates_with_unequal_folds(tmp_path):
     f = _fold_fitter(fn, tmp_path)
     h0, _ = yields("noisy", 0.0)
     h1, _ = yields("noisy", 1.0)
-    np.testing.assert_allclose(h1[:, 1] - h0[:, 1], [15.0, -3.0], rtol=1e-10)
+    np.testing.assert_allclose(h1[:, 1] - h0[:, 1], [7.5, 7.5, -6.0], rtol=1e-10)
 
 
 @pytest.mark.parametrize("sparse", [False, True], ids=["dense", "sparse"])
-def test_empty_fold_is_no_deviation(sparse, tmp_path):
-    """For log_normal an empty fold predicts zero whatever its logk (written as
-    0), so it does not count as a deviation: folds [50, 50, 0] with the same
-    +50% variation in both filled folds are not flagged at tau = 0.1 (the
-    empty fold's logk differs from the full one by log 1.5 = 0.41)."""
+def test_empty_replica_is_no_deviation(sparse, tmp_path):
+    """For log_normal an empty replica predicts zero whatever its logk (written as
+    0), so it does not count as a deviation: folds [100, 0, 0] with a +50%
+    variation are not flagged at tau = 0.1 (the logk of the empty sample without
+    fold 0 differs from the full one by log 1.5 = 0.41)."""
     nb = 3
-    folds = np.array([[50.0] * nb, [50.0] * nb, [0.0] * nb])
+    folds = np.array([[100.0] * nb, [0.0] * nb, [0.0] * nb])
     ax = hist.axis.Regular(nb, 0.0, 1.0, name="x")
     tw = TensorWriter(sparse=sparse)
     tw.add_channel([ax], "ch0")
@@ -462,8 +551,9 @@ def test_empty_fold_is_no_deviation(sparse, tmp_path):
     tw.add_systematic(
         _fold_hist(ax, 1.5 * folds), "up", "sig", "ch0", fold_axis="mcfold"
     )
-    fn = _write(tw, tmp_path, f"empty_fold_dev_{'sp' if sparse else 'de'}.hdf5")
-    f = _fold_fitter(fn, tmp_path, "--mcStatFoldMaxDeviation", "0.1")
+    fn = _write(tw, tmp_path, f"empty_replica_dev_{'sp' if sparse else 'de'}.hdf5")
+    # chisq: a Poisson fit refuses the data in the empty replica
+    f = _fold_fitter(fn, tmp_path, "--chisqFit", "--mcStatFoldMaxDeviation", "0.1")
     assert not np.asarray(f.mcstat_fold_shared_templates).any()
 
 
@@ -579,7 +669,7 @@ def test_low_kstat_opt_out_equals_a_process_without_folds(
     flat = make_low_kstat_toy(tmp_path, False, systematic_type, sparse=sparse)
 
     def state(fn, *extra):
-        # away from the nominal point, where the split meat and the halves'
+        # away from the nominal point, where the split meat and the replicas'
         # residuals do not vanish
         f = _fold_fitter(fn, tmp_path, *extra)
         _set_param(f, "tilt", 0.7)

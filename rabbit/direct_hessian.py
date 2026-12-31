@@ -159,6 +159,125 @@ def _bound_fold_derivs(fitter, d):
     return b, b1, b2
 
 
+class _ReplicaExponents:
+    """The exponents of the k leave-one-out replicas with bounded split logk
+    (log_normal, Fitter._bound_fold_deviation) and their derivatives.
+
+    With E_r, E the exponents of replica r and of the full sample per (bin,
+    process), x_r = E_r - E the deviations and c_r = dx_r / dtheta their slopes,
+    the bounded exponent is E + d_r. For k = 2 each half has d_r = b(x_r) of its
+    own deviation. For k > 2 (taper) d_r = phi(t) x_r with one factor for all the
+    replicas of a template, phi = 1 / (1 + t / kappa^2), t = w sum_r x_r^2,
+    w = (k-1)/k; with R = dt / dtheta = 2 w sum_g x_g c_g
+
+        dd_r   = phi c_r + x_r phi' R
+        d2 d_r = phi' (R c_r^T + c_r R^T)
+                 + x_r (phi'' R R^T + 2 w phi' sum_g c_g c_g^T)
+                 + diag(f'') (the same linear combination as dd_r of the
+                              logkhalfdiff columns, asymmetric tensors)."""
+
+    def __init__(self, builder, logk_full, mthetaalpha, d1_asym):
+        fitter = builder.fitter
+        self.builder = builder
+        self.k = k = fitter.n_folds
+        self.nbins = nbins = fitter.indata.nbins
+        self.sym = fitter.indata.symmetric_tensor
+        self.logk = fitter.logk_folds
+        self.logk_full = logk_full
+        self.d1_asym = d1_asym
+        self.w = (k - 1.0) / k
+        nproc = fitter.indata.nproc
+
+        def exponent(lk):
+            return tf.reshape(
+                tf.matmul(tf.reshape(lk, [nbins * nproc, -1]), mthetaalpha),
+                [nbins, nproc],
+            )
+
+        full = exponent(logk_full)
+        self.x = [exponent(self.logk[r, :nbins]) - full for r in range(k)]
+        if k == 2:
+            derivs = [_bound_fold_derivs(fitter, x) for x in self.x]
+            self.logsnorm = [full + d[0] for d in derivs]
+            self.b1 = [d[1] for d in derivs]
+            self.b2 = [d[2] for d in derivs]
+        else:
+            if fitter.mcstat_fold_bound_form != "taper":
+                raise NotImplementedError(
+                    "Direct k-fold Hessian with k > 2 folds: taper bound only"
+                )
+            inv = 1.0 / fitter.mcstat_fold_bound**2
+            t = self.w * tf.add_n([tf.square(x) for x in self.x])
+            self.phi = 1.0 / (1.0 + inv * t)
+            self.phi1 = -inv * tf.square(self.phi)
+            self.phi2 = 2.0 * inv**2 * self.phi**3
+            self.logsnorm = [full + self.phi * x for x in self.x]
+        self._dt = {}
+
+    def _part(self, lk, p, n, part):
+        """[nbins, n] columns of process p from logk `lk` [nbins, nproc, ...]:
+        the slope d(exponent) / d(theta), or the logkhalfdiff columns"""
+        if part == "halfdiff":
+            return lk[:, p, 1, :n]
+        if self.sym:
+            return self.builder._effective_proc_logk(lk[:, p, :n], None)
+        return self.builder._effective_proc_logk(lk[:, p, :, :n], self.d1_asym[:n])
+
+    def _deviation(self, r, p, n, part, full):
+        # the slice of one process only: logk_folds[r] is as large as logk
+        lk = self.logk[r, : self.nbins, p : p + 1]
+        return self._part(lk, 0, n, part) - full
+
+    def _dt_columns(self, p, n, part, full):
+        """R = dt / dtheta of process p, [nbins, n] (kept: used by all replicas)"""
+        key = (p, n, part)
+        if key not in self._dt:
+            self._dt[key] = (2.0 * self.w) * tf.add_n(
+                [
+                    self.x[g][:, p : p + 1] * self._deviation(g, p, n, part, full)
+                    for g in range(self.k)
+                ]
+            )
+        return self._dt[key]
+
+    def columns(self, r, p, n, part="slope"):
+        """d(bounded exponent of replica r, process p) / d(theta[:n]), [nbins, n],
+        or the same combination of the logkhalfdiff columns"""
+        full = self._part(self.logk_full, p, n, part)
+        dev = self._deviation(r, p, n, part, full)
+        if self.k == 2:
+            return full + self.b1[r][:, p : p + 1] * dev
+        xphi1 = (self.x[r] * self.phi1)[:, p : p + 1]
+        return (
+            full
+            + self.phi[:, p : p + 1] * dev
+            + xphi1 * self._dt_columns(p, n, part, full)
+        )
+
+    def second_order(self, p, n, weights):
+        """sum_r sum_b weights[r]_b d2 d_r / dtheta^2 of process p, [n, n], without
+        the diagonal term of the asymmetric interpolation"""
+        full = self._part(self.logk_full, p, n, "slope")
+        c = [self._deviation(r, p, n, "slope", full) for r in range(self.k)]
+
+        def outer(a, b, w=None):
+            return tf.matmul(a, b if w is None else b * w[:, None], transpose_a=True)
+
+        if self.k == 2:
+            return tf.add_n(
+                [outer(c[r], c[r], weights[r] * self.b2[r][:, p]) for r in range(2)]
+            )
+        s = tf.add_n([weights[r] * self.x[r][:, p] for r in range(self.k)])
+        u = tf.add_n([weights[r][:, None] * c[r] for r in range(self.k)])
+        dt = self._dt_columns(p, n, "slope", full)
+        half = outer(
+            dt,
+            self.phi1[:, p : p + 1] * u + (0.5 * s * self.phi2[:, p])[:, None] * dt,
+        )
+        w = 2.0 * self.w * self.phi1[:, p] * s
+        return half + tf.transpose(half) + tf.add_n([outer(cg, cg, w) for cg in c])
+
+
 def _mcstat_bb_compensator_from_muv(fitter, mu_v, meat=False):
     """Exact bin-by-bin stat compensator for static lite mode as a function of mu_v.
 
@@ -687,7 +806,8 @@ class DirectHessianBuilder:
         *,
         fixed_beta=None,
         add_ubeta=True,
-        fold_bound_base=None,
+        replica=None,
+        second_order_weights=None,
         stat_only_nstat=None,
         comp_weight=0.0,
         comp_meat=False,
@@ -697,8 +817,12 @@ class DirectHessianBuilder:
     ):
         """Exact Hessian contribution of a single (norm_bp, logk_term) likelihood term.
 
-        ``fold_bound_base``: optional ``(logk_full, logsnorm_full)`` when this
-        term is a bounded split-logk fold (``logsnorm = logsnorm_full + b(d)``).
+        ``replica``: optional ``(_ReplicaExponents, r)`` when this term is a
+        leave-one-out replica with bounded split logk; ``logk_term`` is then the
+        full logk, used for the processes without fold differences. The second
+        derivatives of its deviations, which couple the replicas, are not
+        included: the factors [nbins, nproc] they multiply are appended to the
+        list ``second_order_weights``.
         ``stat_only_nstat``: if not None, compute only the leading
         ``[nstat, nstat]`` submatrix (used by ``impacts_parms`` for ``hess_no_bbb``).
         ``gauss_newton``: if True, drop second-order residual terms and clamp the
@@ -716,18 +840,13 @@ class DirectHessianBuilder:
         sym = fitter.indata.symmetric_tensor
 
         # Forward yields for this term
-        mlogk = tf.reshape(logk_term, [nbins * nproc, -1])
-        logsnorm_raw = tf.reshape(tf.matmul(mlogk, mthetaalpha), [nbins, nproc])
-
-        if fold_bound_base is not None:
-            logk_full, logsnorm_full = fold_bound_base
-            d_fold = logsnorm_raw - logsnorm_full
-            b_val, b1, b2 = _bound_fold_derivs(fitter, d_fold)
-            logsnorm = logsnorm_full + b_val
+        if replica is not None:
+            exponents, r_idx = replica
+            logsnorm = exponents.logsnorm[r_idx]
         else:
-            logk_full = None
-            b1 = b2 = None
-            logsnorm = logsnorm_raw
+            exponents = r_idx = None
+            mlogk = tf.reshape(logk_term, [nbins * nproc, -1])
+            logsnorm = tf.reshape(tf.matmul(mlogk, mthetaalpha), [nbins, nproc])
 
         if log_normal:
             y_bp = norm_bp * tf.exp(logsnorm)
@@ -775,29 +894,21 @@ class DirectHessianBuilder:
         else:
             nsyst_need = nsyst
 
-        # Helper to slice effective slope E_p [nbins, nsyst_need] (and fold diff D_p if bounded)
+        # Helper to slice effective slope E_p [nbins, nsyst_need]
         def _proc_slopes(p):
+            if replica is not None and self.proc_has_fold_diff[p]:
+                return exponents.columns(r_idx, p, nsyst_need)
             if sym:
                 lp = logk_term[:, p, :nsyst_need]
                 d1_s = None
             else:
                 lp = logk_term[:, p, :, :nsyst_need]
                 d1_s = d1_asym[:nsyst_need]
-            E_raw = self._effective_proc_logk(lp, d1_s)
-            if fold_bound_base is not None and self.proc_has_fold_diff[p]:
-                if sym:
-                    lf = logk_full[:, p, :nsyst_need]
-                else:
-                    lf = logk_full[:, p, :, :nsyst_need]
-                E_full = self._effective_proc_logk(lf, d1_s)
-                D_p = E_raw - E_full
-                E_p = E_full + b1[:, p : p + 1] * D_p
-                return E_p, D_p
-            return E_raw, None
+            return self._effective_proc_logk(lp, d1_s)
 
         # 1. Systematic Jacobians J_v, J_c [nbins, nsyst_need] and H_ss
-        # Combined into a single per-process pass so E_p and D_p are only
-        # formed once per process (cuts memory traffic ~2x in k-fold!).
+        # Combined into a single per-process pass so E_p is only formed once per
+        # process.
         if nsyst_need > 0:
             if log_normal:
                 scale_bp = mu_bp
@@ -816,13 +927,15 @@ class DirectHessianBuilder:
                 sc_bp = None
 
             a_bp = g_bp * scale_bp  # [nbins, nproc]
+            if second_order_weights is not None:
+                second_order_weights.append(a_bp)
             H_ss = tf.zeros([nsyst_need, nsyst_need], dtype=dtype)
             J_v = tf.zeros([nbins, nsyst_need], dtype=dtype)
             J_c = tf.zeros([nbins, nsyst_need], dtype=dtype) if has_zv else None
             diag_extra = (
                 tf.zeros([nsyst_need], dtype=dtype) if d2_asym is not None else None
             )
-            use_fast_einsum = sym and fold_bound_base is None and nsyst_need == nsyst
+            use_fast_einsum = sym and replica is None and nsyst_need == nsyst
 
             # Only full-sample calls can use support from the nominal tensor.
             # Fold-specific slopes and normalizations may have wider support.
@@ -842,7 +955,7 @@ class DirectHessianBuilder:
                     acols = self.proc_active_cols[p]
                     arows = (
                         self.proc_active_rows[p]
-                        if (use_row_filter and log_normal and fold_bound_base is None)
+                        if (use_row_filter and log_normal and replica is None)
                         else None
                     )
                     if (
@@ -942,43 +1055,34 @@ class DirectHessianBuilder:
                             H_ss = H_ss + h_s
                             del h_s
                         else:
-                            E_p, D_p = _proc_slopes(p)
+                            E_p = _proc_slopes(p)
                             if not use_fast_einsum:
                                 J_v = J_v + sv_bp[:, p : p + 1] * E_p
                                 if has_zv and self.proc_has_zv[p]:
                                     J_c = J_c + sc_bp[:, p : p + 1] * E_p
                             if need_hss_p:
-                                if arows is not None and D_p is None:
+                                if arows is not None:
                                     E_r = tf.gather(E_p, arows, axis=0)
                                     a_r = tf.gather(a_bp[:, p : p + 1], arows, axis=0)
                                     H_ss = H_ss + tf.matmul(
                                         E_r, E_r * a_r, transpose_a=True
                                     )
-                                    del E_r, a_r, E_p
+                                    del E_r, a_r
                                 else:
                                     H_ss = H_ss + tf.matmul(
                                         E_p,
                                         E_p * a_bp[:, p : p + 1],
                                         transpose_a=True,
                                     )
-                                    del E_p
-                                if D_p is not None and fitter.mcstat_fold_bound > 0.0:
-                                    H_ss = H_ss + tf.matmul(
-                                        D_p,
-                                        D_p * (a_bp[:, p : p + 1] * b2[:, p : p + 1]),
-                                        transpose_a=True,
-                                    )
-                                del D_p
-                            else:
-                                del E_p, D_p
+                            del E_p
 
                     if d2_asym is not None and not gauss_newton:
-                        l1_p = logk_term[:, p, 1, :nsyst_need]
-                        if fold_bound_base is not None and self.proc_has_fold_diff[p]:
-                            l1_f = logk_full[:, p, 1, :nsyst_need]
-                            l1_eff = l1_f + b1[:, p : p + 1] * (l1_p - l1_f)
+                        if replica is not None and self.proc_has_fold_diff[p]:
+                            l1_eff = exponents.columns(
+                                r_idx, p, nsyst_need, part="halfdiff"
+                            )
                         else:
-                            l1_eff = l1_p
+                            l1_eff = logk_term[:, p, 1, :nsyst_need]
                         diag_extra = diag_extra + tf.reduce_sum(
                             a_bp[:, p : p + 1] * l1_eff, axis=0
                         )
@@ -1054,7 +1158,7 @@ class DirectHessianBuilder:
                     Jc_m = tf.gather(J_c, bin_idx_m)
                     rhs_m = rhs_m + Jc_m * w_ac_m[:, :, None]
                 if log_normal and not gauss_newton:
-                    E_p0, _ = _proc_slopes(p_idx)
+                    E_p0 = _proc_slopes(p_idx)
                     Ep_m = tf.gather(E_p0, bin_idx_m)
                     rhs_m = rhs_m + Ep_m * g_m[:, :, None]
                 H_as_m = tf.matmul(J_mu_m, rhs_m, transpose_a=True)
@@ -1117,6 +1221,18 @@ class DirectHessianBuilder:
             gauss_newton=bool(gauss_newton),
         )
 
+    def _replica_exponents(self, logk_full, mthetaalpha, d1_asym):
+        """The bounded exponents of the replicas, None without bounded split
+        logk"""
+        fitter = self.fitter
+        if (
+            fitter.logk_folds is None
+            or fitter.indata.systematic_type != "log_normal"
+            or fitter.mcstat_fold_bound <= 0.0
+        ):
+            return None
+        return _ReplicaExponents(self, logk_full, mthetaalpha, d1_asym)
+
     def _compute_hessian_impl(
         self, profile, stat_only_nstat=None, meat=False, gauss_newton=False
     ):
@@ -1159,7 +1275,7 @@ class DirectHessianBuilder:
                 gauss_newton=bool(gauss_newton),
             )
         else:
-            w_full, w_A, w_B = fitter.jackknife_weights
+            w_full, w_loo = fitter.jackknife_weights
             # The bin-by-bin stat compensator enters once (weight 1.0) in the
             # objective, so attach weight 1.0 / w_full to the full term before
             # multiplying H_full by w_full.
@@ -1183,65 +1299,46 @@ class DirectHessianBuilder:
 
             split = fitter.logk_folds is not None
             k = fitter.n_folds
-            a, b = fitter.n_half_folds
-            if split and k == 2 and a == 1 and b == 1:
-                # Most common k-fold case (2 equal halves): each half is 2 * fold i
-                mlogk_full = tf.reshape(logk_full, [nbins * nproc, -1])
-                logsnorm_full = tf.reshape(
-                    tf.matmul(mlogk_full, mthetaalpha), [nbins, nproc]
-                )
-                bound_base = (
-                    (logk_full, logsnorm_full)
-                    if fitter.indata.systematic_type == "log_normal"
-                    and fitter.mcstat_fold_bound > 0.0
-                    else None
-                )
-                for h_idx, w_h in ((0, w_A), (1, w_B)):
-                    fixed_b = None if profile else fitter.mcstat_half_beta[h_idx]
-                    lk_h = fitter.logk_folds[h_idx, :nbins]
+            exponents = self._replica_exponents(logk_full, mthetaalpha, d1_asym)
+            weights = [] if exponents is not None else None
+            for r in range(k):
+                lk_r = logk_full
+                if split and exponents is None:
+                    lk_r = fitter.logk_folds[r, :nbins]
                     if fitter.indata.systematic_type == "normal":
-                        lk_h = tf.constant(2.0, dtype) * lk_h
-                    H_h = self._single_term_hessian(
-                        all_params,
-                        rnorm_full,
-                        theta,
-                        mthetaalpha,
-                        d1_asym,
-                        d2_asym,
-                        tf.constant(2.0, dtype)
-                        * fitter.indata.norm_folds[h_idx, :nbins],
-                        lk_h,
-                        profile=profile,
-                        fixed_beta=fixed_b,
-                        add_ubeta=False,
-                        fold_bound_base=bound_base,
-                        stat_only_nstat=stat_only_nstat,
-                    )
-                    H = H - tf.constant(w_h, dtype) * H_h
-                    del H_h
-            elif not split:
-                for h_idx, w_h in ((0, w_A), (1, w_B)):
-                    fixed_b = None if profile else fitter.mcstat_half_beta[h_idx]
-                    H_h = self._single_term_hessian(
-                        all_params,
-                        rnorm_full,
-                        theta,
-                        mthetaalpha,
-                        d1_asym,
-                        d2_asym,
-                        fitter.norm_halves[h_idx, :nbins],
-                        logk_full,
-                        profile=profile,
-                        fixed_beta=fixed_b,
-                        add_ubeta=False,
-                        stat_only_nstat=stat_only_nstat,
-                    )
-                    H = H - tf.constant(w_h, dtype) * H_h
-                    del H_h
-            else:
-                raise NotImplementedError(
-                    "Direct k-fold Hessian with split logk and k > 2"
+                        # rescaled like the replica's nominal
+                        lk_r = tf.constant(k / (k - 1.0), dtype) * lk_r
+                H_r = self._single_term_hessian(
+                    all_params,
+                    rnorm_full,
+                    theta,
+                    mthetaalpha,
+                    d1_asym,
+                    d2_asym,
+                    fitter.norm_replicas[r, :nbins],
+                    lk_r,
+                    profile=profile,
+                    fixed_beta=None if profile else fitter.mcstat_replica_beta[r],
+                    add_ubeta=False,
+                    replica=None if exponents is None else (exponents, r),
+                    second_order_weights=weights,
+                    stat_only_nstat=stat_only_nstat,
                 )
+                H = H - tf.constant(w_loo, dtype) * H_r
+                del H_r, lk_r
+            if weights:
+                # second derivatives of the bounded deviations, over all replicas
+                nmodel = fitter.param_model.nparams
+                nsyst_need = int(H.shape[0]) - nmodel
+                H_2nd = tf.zeros([nsyst_need, nsyst_need], dtype=dtype)
+                for p in range(nproc):
+                    if self.proc_has_fold_diff[p]:
+                        H_2nd = H_2nd + exponents.second_order(
+                            p,
+                            nsyst_need,
+                            [tf.constant(-w_loo, dtype) * a[:, p] for a in weights],
+                        )
+                H = H + tf.pad(H_2nd, [[nmodel, 0], [nmodel, 0]])
 
         # Add prior curvature cw and parameter-only regularizer Hessians
         n_out = int(H.shape[0])
@@ -1258,9 +1355,15 @@ class DirectHessianBuilder:
         fitter = self.fitter
         if not can_use_direct_hessian(fitter):
             return False
-        if fitter._fold_debias_active() and fitter.logk_folds is not None:
-            if fitter.n_folds != 2 or fitter.n_half_folds != (1, 1):
-                return False
+        if (
+            fitter._fold_debias_active()
+            and fitter.logk_folds is not None
+            and fitter.n_folds > 2
+            and fitter.indata.systematic_type == "log_normal"
+            and fitter.mcstat_fold_bound > 0.0
+            and fitter.mcstat_fold_bound_form != "taper"
+        ):
+            return False
         return True
 
     def hessian(self, profile=True, gauss_newton=False):
@@ -1296,19 +1399,14 @@ class DirectHessianBuilder:
 
         mthetaalpha, d1_asym, _ = self._mthetaalpha_fn(theta)
         logk_full = fitter.logk[:nbins]
-        mlogk_full = tf.reshape(logk_full, [nbins * nproc, -1])
-        logsnorm_full = tf.reshape(tf.matmul(mlogk_full, mthetaalpha), [nbins, nproc])
 
         # Reference prediction nref and diagonal Fisher weight D = 1 / (var + var_bb)
-        def _yields_bp(norm_bp, logk_t, bound_base=None, add_scale=1.0):
-            ml = tf.reshape(logk_t, [nbins * nproc, -1])
-            ls_raw = tf.reshape(tf.matmul(ml, mthetaalpha), [nbins, nproc])
-            if bound_base is not None:
-                b_val, b1, _ = _bound_fold_derivs(fitter, ls_raw - logsnorm_full)
-                ls = logsnorm_full + b_val
+        def _yields_bp(norm_bp, logk_t, replica=None, add_scale=1.0):
+            if replica is not None:
+                ls = replica[0].logsnorm[replica[1]]
             else:
-                b1 = None
-                ls = ls_raw
+                ml = tf.reshape(logk_t, [nbins * nproc, -1])
+                ls = tf.reshape(tf.matmul(ml, mthetaalpha), [nbins, nproc])
             if log_normal:
                 y = norm_bp * tf.exp(ls)
                 mu = rnorm_full * y
@@ -1320,7 +1418,7 @@ class DirectHessianBuilder:
                     else ls
                 )
                 mu = norm_bp * rnorm_full + tf.constant(add_scale, dtype) * scaled
-            return y, mu, b1
+            return y, mu
 
         J_r_cached = None
         if nmodel > 0:
@@ -1329,7 +1427,7 @@ class DirectHessianBuilder:
             zeros_m = tf.zeros(tf.shape(bin_idx_m), dtype=dtype)
             J_r_cached, _ = self._abcd_slice_derivs(all_params, zeros_m)
 
-        def _jacobians(y_bp, mu_bp, logk_t, b1=None, add_scale=1.0):
+        def _jacobians(y_bp, mu_bp, logk_t, replica=None, add_scale=1.0):
             # Systematic Jacobian J_s [nbins, nsyst]
             if log_normal:
                 scale_bp = mu_bp
@@ -1341,7 +1439,7 @@ class DirectHessianBuilder:
                 )
                 scale_bp = tf.constant(add_scale, dtype) * base_s
 
-            if sym and b1 is None:
+            if sym and replica is None:
                 J_s = tf.einsum("bp,bps->bs", scale_bp, logk_t)
             else:
                 J_s = tf.zeros([nbins, nsyst], dtype=dtype)
@@ -1353,14 +1451,11 @@ class DirectHessianBuilder:
                         and not self.proc_has_fold_diff[p]
                     ):
                         continue
-                    lp = logk_t[:, p, :] if sym else logk_t[:, p, :, :]
-                    E_raw = self._effective_proc_logk(lp, d1_asym)
-                    if b1 is not None and self.proc_has_fold_diff[p]:
-                        lf = logk_full[:, p, :] if sym else logk_full[:, p, :, :]
-                        E_f = self._effective_proc_logk(lf, d1_asym)
-                        E_p = E_f + b1[:, p : p + 1] * (E_raw - E_f)
+                    if replica is not None and self.proc_has_fold_diff[p]:
+                        E_p = replica[0].columns(replica[1], p, nsyst)
                     else:
-                        E_p = E_raw
+                        lp = logk_t[:, p, :] if sym else logk_t[:, p, :, :]
+                        E_p = self._effective_proc_logk(lp, d1_asym)
                     J_s = J_s + scale_bp[:, p : p + 1] * E_p
 
             if nmodel > 0:
@@ -1389,7 +1484,7 @@ class DirectHessianBuilder:
 
         var_bb = fitter._bb_model_variance()
         if not fitter._fold_debias_active():
-            y_bp, mu_bp, _ = _yields_bp(fitter.indata.norm[:nbins], logk_full)
+            y_bp, mu_bp = _yields_bp(fitter.indata.norm[:nbins], logk_full)
             nref = tf.reduce_sum(mu_bp, axis=-1)
             var = fitter.varnobs if fitter.chisqFit else nref
             if var_bb is not None:
@@ -1398,50 +1493,46 @@ class DirectHessianBuilder:
             J_s, J_mu_m = _jacobians(y_bp, mu_bp, logk_full)
             F = _jt_d_j(J_s, J_mu_m, D)
         else:
+            # Gauss-Newton form of the jackknife (Fitter._fisher_data_terms): the
+            # leave-one-out predictions and their mean
             k = fitter.n_folds
             split = fitter.logk_folds is not None
-            bound_base = (
-                (logk_full, logsnorm_full)
-                if split and log_normal and fitter.mcstat_fold_bound > 0.0
-                else None
-            )
-            add_s = 1.0 if split else 1.0 / k
-            fold_J_s = []
-            fold_J_m = []
-            n_sum = tf.zeros([nbins], dtype=dtype)
-            for i in range(k):
-                lk_i = fitter.logk_folds[i, :nbins] if split else logk_full
-                y_i, mu_i, b1_i = _yields_bp(
-                    fitter.indata.norm_folds[i, :nbins],
-                    lk_i,
-                    bound_base=bound_base,
-                    add_scale=add_s,
+            exponents = self._replica_exponents(logk_full, mthetaalpha, d1_asym)
+            add_s = k / (k - 1.0) if split else 1.0
+            rep_J_s = []
+            rep_J_m = []
+            n_mean = tf.zeros([nbins], dtype=dtype)
+            for r in range(k):
+                rep = None if exponents is None else (exponents, r)
+                lk_r = (
+                    fitter.logk_folds[r, :nbins] if split and rep is None else logk_full
                 )
-                n_sum = n_sum + tf.reduce_sum(mu_i, axis=-1)
-                js_i, jm_i = _jacobians(y_i, mu_i, lk_i, b1=b1_i, add_scale=add_s)
-                fold_J_s.append(js_i)
+                y_r, mu_r = _yields_bp(
+                    fitter.norm_replicas[r, :nbins], lk_r, replica=rep, add_scale=add_s
+                )
+                n_mean = n_mean + tf.reduce_sum(mu_r, axis=-1) / k
+                js_r, jm_r = _jacobians(y_r, mu_r, lk_r, replica=rep, add_scale=add_s)
+                rep_J_s.append(js_r)
                 if nmodel > 0:
-                    fold_J_m.append(jm_i)
+                    rep_J_m.append(jm_r)
 
-            var = fitter.varnobs if fitter.chisqFit else n_sum
+            var = fitter.varnobs if fitter.chisqFit else n_mean
             if var_bb is not None:
                 var = var + var_bb
-            D = tf.math.divide_no_nan(tf.ones_like(n_sum), var)
+            D = tf.math.divide_no_nan(tf.ones_like(n_mean), var)
 
-            J_s_sum = tf.add_n(fold_J_s)
-            J_m_sum = tf.add_n(fold_J_m) if nmodel > 0 else None
-            F_sum = _jt_d_j(J_s_sum, J_m_sum, D)
+            F = _jt_d_j(
+                tf.add_n(rep_J_s) / k, tf.add_n(rep_J_m) / k if nmodel > 0 else None, D
+            )
             if debiased:
-                coeff = tf.constant(k / (k - 1.0), dtype)
+                w_full, w_loo = fitter.jackknife_weights
                 F_self = tf.add_n(
                     [
-                        _jt_d_j(fold_J_s[i], fold_J_m[i] if nmodel > 0 else None, D)
-                        for i in range(k)
+                        _jt_d_j(rep_J_s[r], rep_J_m[r] if nmodel > 0 else None, D)
+                        for r in range(k)
                     ]
                 )
-                F = coeff * (F_sum - F_self)
-            else:
-                F = F_sum
+                F = tf.constant(w_full, dtype) * F - tf.constant(w_loo, dtype) * F_self
 
         # Subtract _gn_marginal_variance_term() Hessian when applicable
         # (matches Fitter._gn_shift: active for the meat / undebiased Fisher
@@ -1457,7 +1548,7 @@ class DirectHessianBuilder:
                 / tf.where(ok_b, bb.sumw[:nbins], 1.0),
                 0.0,
             )
-            y_f, mu_f, _ = _yields_bp(fitter.indata.norm[:nbins], logk_full)
+            y_f, mu_f = _yields_bp(fitter.indata.norm[:nbins], logk_full)
             if self.has_zv:
                 zv_m = bb.proc_zero_var_mask[:nbins]
                 mu_v_bp = tf.where(zv_m, tf.zeros_like(mu_f), mu_f)
@@ -1516,22 +1607,22 @@ class DirectHessianBuilder:
 
     def can_handle_split_meat(self):
         fitter = self.fitter
-        return (
-            self.can_handle_current_state()
-            and fitter._fold_debias_active()
-            and fitter.n_folds == 2
-            and fitter.n_half_folds == (1, 1)
-        )
+        return self.can_handle_current_state() and fitter._fold_debias_active()
 
     def _compute_split_meat_impl(self):
         """Exact analytical split-contrast meat B_split = L C L^T + 1/2 Q C Q^T
-        for k = 2 (two equal halves).
+        for any number of folds (Fitter._mcstat_split_meat_hvp_batch).
 
-        For k = 2, the conditional fold covariance given the full sum is rank 1
-        per (bin, proc): C_{b,p} = c_{b,p} [1, -1]^T [1, -1] with
-        c_{b,p} = v_0 v_1 / (v_0 + v_1). Thus B_split reduces to a small number
-        of dense DGEMMs over the active MC processes instead of 4 * npar mixed
-        autodiff Hessian-vector products.
+        With G_r = dL_r / dN_r the derivative of the likelihood of replica r with
+        respect to its nominal template, N_r = k/(k-1) sum_{f != f_r} F_f and the
+        weight (k-1)/k of the replicas in the jackknife, the derivative of the
+        objective with respect to fold f is G_{r(f)} - sum_r G_r, r(f) the replica
+        that lacks fold f. The sum is common to the folds, which the covariance
+        C = diag(v) - v v^T / sum(v) of the folds given the full sample projects
+        out: per (bin, proc) B_split is the v-weighted scatter of the k rows
+        Y_r = dG_r / dx, v_r the variance of the fold that replica r lacks. That
+        is k dense DGEMMs per process (one for k = 2, C being of rank 1) instead
+        of 4 * npar mixed autodiff Hessian-vector products.
         """
         fitter = self.fitter
         nbins = fitter.indata.nbins
@@ -1542,6 +1633,7 @@ class DirectHessianBuilder:
         log_normal = fitter.indata.systematic_type == "log_normal"
         sym = fitter.indata.symmetric_tensor
         split = fitter.logk_folds is not None
+        k = fitter.n_folds
 
         poi = fitter.get_poi()
         model_nui = fitter.get_model_nui()
@@ -1555,55 +1647,48 @@ class DirectHessianBuilder:
 
         mthetaalpha, d1_asym, _ = self._mthetaalpha_fn(theta)
         logk_full = fitter.logk[:nbins]
-        mlogk_full = tf.reshape(logk_full, [nbins * nproc, -1])
-        logsnorm_full = tf.reshape(tf.matmul(mlogk_full, mthetaalpha), [nbins, nproc])
+        exponents = self._replica_exponents(logk_full, mthetaalpha, d1_asym)
+        # the split logk of an additive systematic is that of the replica's
+        # (k-1)/k of the events, rescaled like its nominal
+        add_scale = tf.constant(k / (k - 1.0) if split else 1.0, dtype)
 
-        # Precompute per-half fold-independent scaling s_h, exp_h, add_h, b1_h
-        exp_halves = []
-        s_halves = []
-        add_halves = []
-        b1_halves = []
-        lk_halves = []
-        for h in range(2):
-            lk_h = fitter.logk_folds[h, :nbins] if split else logk_full
-            lk_halves.append(lk_h)
-            if split:
-                ml_h = tf.reshape(lk_h, [nbins * nproc, -1])
-                ls_raw = tf.reshape(tf.matmul(ml_h, mthetaalpha), [nbins, nproc])
-                if log_normal and fitter.mcstat_fold_bound > 0.0:
-                    b_val, b1_h, _ = _bound_fold_derivs(fitter, ls_raw - logsnorm_full)
-                    ls_h = logsnorm_full + b_val
-                else:
-                    b1_h = None
-                    ls_h = ls_raw
+        # Fold-independent scaling of each replica: s_r = d mu / d N, exp_r, add_r
+        exp_reps = []
+        s_reps = []
+        add_reps = []
+        lk_reps = []
+        for r in range(k):
+            if exponents is not None:
+                # logk_full is read only for processes without fold differences
+                lk_r, ls_r = logk_full, exponents.logsnorm[r]
             else:
-                b1_h = None
-                ls_h = logsnorm_full
-            b1_halves.append(b1_h)
-            if log_normal:
-                eh = tf.exp(ls_h)
-                exp_halves.append(eh)
-                s_halves.append(rnorm_full * eh)
-                add_halves.append(None)
-            else:
-                exp_halves.append(None)
-                s_halves.append(rnorm_full)
-                scaled = (
-                    ls_h * fitter.rnorm_init[:nbins]
-                    if fitter.rnorm_init is not None
-                    else ls_h
+                lk_r = fitter.logk_folds[r, :nbins] if split else logk_full
+                ls_r = tf.reshape(
+                    tf.matmul(tf.reshape(lk_r, [nbins * nproc, -1]), mthetaalpha),
+                    [nbins, nproc],
                 )
-                add_halves.append(tf.constant(2.0, dtype) * scaled if split else scaled)
+            lk_reps.append(lk_r)
+            if log_normal:
+                er = tf.exp(ls_r)
+                exp_reps.append(er)
+                s_reps.append(rnorm_full * er)
+                add_reps.append(None)
+            else:
+                exp_reps.append(None)
+                s_reps.append(rnorm_full)
+                scaled = (
+                    ls_r * fitter.rnorm_init[:nbins]
+                    if fitter.rnorm_init is not None
+                    else ls_r
+                )
+                add_reps.append(add_scale * scaled)
 
-        def _half_slope(h, p):
-            lk_h = lk_halves[h]
-            lp = lk_h[:, p, :] if sym else lk_h[:, p, :, :]
-            E_raw = self._effective_proc_logk(lp, d1_asym)
-            if b1_halves[h] is not None and self.proc_has_fold_diff[p]:
-                lf = logk_full[:, p, :] if sym else logk_full[:, p, :, :]
-                E_f = self._effective_proc_logk(lf, d1_asym)
-                return E_f + b1_halves[h][:, p : p + 1] * (E_raw - E_f)
-            return E_raw
+        def _slope(r, p):
+            if exponents is not None and self.proc_has_fold_diff[p]:
+                return exponents.columns(r, p, nsyst)
+            lk_r = lk_reps[r]
+            lp = lk_r[:, p, :] if sym else lk_r[:, p, :, :]
+            return self._effective_proc_logk(lp, d1_asym)
 
         if nmodel > 0:
             info = self.abcd_info
@@ -1622,23 +1707,24 @@ class DirectHessianBuilder:
             p_idx = bin_idx_m = J_r = is_c_p0_m = is_v_p0_m = None
 
         def _eval_state(F_tensor):
-            # Evaluate both halves at fold templates F_tensor [2, nbins, nproc]
-            halves_state = []
-            for h in range(2):
-                F_h = F_tensor[h]
+            # Evaluate the replicas at fold templates F_tensor [k, nbins, nproc]
+            N_reps = fitter._leave_one_out_templates(F_tensor)
+            state = []
+            for r in range(k):
+                N_r = N_reps[r]
                 if log_normal:
-                    mu_h = tf.constant(2.0, dtype) * F_h * s_halves[h]
-                    scale_h = mu_h
+                    mu_r = N_r * s_reps[r]
+                    scale_r = mu_r
                 else:
-                    mu_h = tf.constant(2.0, dtype) * F_h * s_halves[h] + add_halves[h]
+                    mu_r = N_r * s_reps[r] + add_reps[r]
                     base_s = (
                         fitter.rnorm_init[:nbins]
                         if fitter.rnorm_init is not None
                         else tf.ones([nbins, nproc], dtype=dtype)
                     )
-                    scale_h = tf.constant(2.0, dtype) * base_s if split else base_s
+                    scale_r = add_scale * base_s
                 g_v, g_c, w_vv, w_vc, w_cc, zv_m = self._bin_derivs(
-                    mu_h,
+                    mu_r,
                     profile=True,
                     fixed_beta=None,
                     add_ubeta=False,
@@ -1646,17 +1732,15 @@ class DirectHessianBuilder:
                 )
                 has_zv = zv_m is not None
                 if has_zv:
-                    sv_h = tf.where(zv_m, tf.zeros_like(scale_h), scale_h)
-                    sc_h = tf.where(zv_m, scale_h, tf.zeros_like(scale_h))
+                    sv_r = tf.where(zv_m, tf.zeros_like(scale_r), scale_r)
+                    sc_r = tf.where(zv_m, scale_r, tf.zeros_like(scale_r))
                 else:
-                    sv_h = scale_h
-                    sc_h = None
+                    sv_r = scale_r
+                    sc_r = None
 
-                if sym and b1_halves[h] is None:
-                    J_v = tf.einsum("bp,bps->bs", sv_h, lk_halves[h])
-                    J_c = (
-                        tf.einsum("bp,bps->bs", sc_h, lk_halves[h]) if has_zv else None
-                    )
+                if sym and exponents is None:
+                    J_v = tf.einsum("bp,bps->bs", sv_r, lk_reps[r])
+                    J_c = tf.einsum("bp,bps->bs", sc_r, lk_reps[r]) if has_zv else None
                 else:
                     J_v = tf.zeros([nbins, nsyst], dtype=dtype)
                     J_c = tf.zeros([nbins, nsyst], dtype=dtype) if has_zv else None
@@ -1668,37 +1752,35 @@ class DirectHessianBuilder:
                             and not self.proc_has_fold_diff[p]
                         ):
                             continue
-                        E_hp = _half_slope(h, p)
-                        J_v = J_v + sv_h[:, p : p + 1] * E_hp
+                        E_rp = _slope(r, p)
+                        J_v = J_v + sv_r[:, p : p + 1] * E_rp
                         if has_zv and self.proc_has_zv[p]:
-                            J_c = J_c + sc_h[:, p : p + 1] * E_hp
-                        del E_hp
+                            J_c = J_c + sc_r[:, p : p + 1] * E_rp
+                        del E_rp
 
                 if nmodel > 0:
-                    y_p0 = tf.constant(2.0, dtype) * F_h[:, p_idx]
+                    y_p0 = N_r[:, p_idx]
                     if log_normal:
-                        y_p0 = y_p0 * exp_halves[h][:, p_idx]
+                        y_p0 = y_p0 * exp_reps[r][:, p_idx]
                     J_mu_m = tf.gather(y_p0, bin_idx_m)[:, :, None] * J_r
                 else:
                     J_mu_m = None
-                halves_state.append(
-                    (g_v, g_c, w_vv, w_vc, w_cc, zv_m, J_v, J_c, J_mu_m)
-                )
-            return halves_state
+                state.append((g_v, g_c, w_vv, w_vc, w_cc, zv_m, J_v, J_c, J_mu_m))
+            return state
 
         F0 = fitter.indata.norm_folds[:, :nbins]
         state_z = _eval_state(F0)
+        # at the mean split the replicas differ only through the split logk
+        state_0 = None
         if split:
             Fmean = tf.broadcast_to(
                 tf.reduce_mean(F0, axis=0, keepdims=True), tf.shape(F0)
             )
             state_0 = _eval_state(Fmean)
-        else:
-            state_0 = None
 
-        v0 = fitter.indata.sumw2_folds[0, :nbins]
-        v1 = fitter.indata.sumw2_folds[1, :nbins]
-        c_bp = tf.math.divide_no_nan(v0 * v1, v0 + v1)
+        # variance of the fold that each replica lacks (common.leave_one_out_weights)
+        v_reps = tf.reverse(fitter.indata.sumw2_folds[:, :nbins], axis=[0])
+        v_sum = tf.reduce_sum(v_reps, axis=0)
 
         B_ss = tf.zeros([nsyst, nsyst], dtype=dtype)
         if nmodel > 0:
@@ -1709,111 +1791,106 @@ class DirectHessianBuilder:
         else:
             B_aa_m = B_as_m = None
 
-        def _diff_for_proc(state, p, E0_p, E1_p):
-            xs_pair = []
-            xa_pair = []
-            for h, E_hp in ((0, E0_p), (1, E1_p)):
-                g_v, g_c, w_vv, w_vc, w_cc, zv_m, J_v, J_c, J_mu_m = state[h]
-                s_hp = s_halves[h][:, p]
+        def _rows_for_proc(state, p, slopes):
+            """Y_r = d^2 L_r / dx dN_rp of each replica: systematics [nbins,
+            nsyst] and ABCD parameters"""
+            xs = []
+            xa = []
+            for r in range(k):
+                g_v, g_c, w_vv, w_vc, w_cc, zv_m, J_v, J_c, J_mu_m = state[r]
+                s_rp = s_reps[r][:, p]
                 if zv_m is not None:
                     is_c = tf.cast(zv_m[:, p], dtype)
                     is_v = 1.0 - is_c
-                    g_hp = is_v * g_v + is_c * g_c
+                    g_rp = is_v * g_v + is_c * g_c
                     w_pv = is_v * w_vv + is_c * w_vc
                     w_pc = is_v * w_vc + is_c * w_cc
-                    xs_h = -(
-                        (s_hp * w_pv)[:, None] * J_v + (s_hp * w_pc)[:, None] * J_c
-                    )
+                    xs_r = (s_rp * w_pv)[:, None] * J_v + (s_rp * w_pc)[:, None] * J_c
                 else:
-                    g_hp = g_v
+                    g_rp = g_v
                     w_pv = w_vv
                     w_pc = None
-                    xs_h = -((s_hp * w_pv)[:, None] * J_v)
+                    xs_r = (s_rp * w_pv)[:, None] * J_v
                 if log_normal:
-                    xs_h = xs_h - (g_hp * s_hp)[:, None] * E_hp
-                xs_pair.append(xs_h)
+                    xs_r = xs_r + (g_rp * s_rp)[:, None] * slopes[r]
+                xs.append(xs_r)
 
                 if nmodel > 0:
-                    s_hp_m = tf.gather(s_hp, bin_idx_m)
+                    s_rp_m = tf.gather(s_rp, bin_idx_m)
                     w_pv_m = tf.gather(w_pv, bin_idx_m)
                     if zv_m is not None:
                         w_pc_m = tf.gather(w_pc, bin_idx_m)
                         w_pa_m = w_pv_m * is_v_p0_m + w_pc_m * is_c_p0_m
                     else:
                         w_pa_m = w_pv_m
-                    xa_h = -((s_hp_m * w_pa_m)[:, :, None] * J_mu_m)
+                    xa_r = (s_rp_m * w_pa_m)[:, :, None] * J_mu_m
                     if p == p_idx:
-                        g_hp_m = tf.gather(g_hp, bin_idx_m)
+                        g_rp_m = tf.gather(g_rp, bin_idx_m)
                         if log_normal:
-                            g_hp_m = g_hp_m * tf.gather(
-                                exp_halves[h][:, p_idx], bin_idx_m
+                            g_rp_m = g_rp_m * tf.gather(
+                                exp_reps[r][:, p_idx], bin_idx_m
                             )
-                        xa_h = xa_h - g_hp_m[:, :, None] * J_r
-                    xa_pair.append(xa_h)
+                        xa_r = xa_r + g_rp_m[:, :, None] * J_r
+                    xa.append(xa_r)
+            return xs, xa
 
-            d_s = xs_pair[0] - xs_pair[1]
-            d_a = (xa_pair[0] - xa_pair[1]) if nmodel > 0 else None
-            return d_s, d_a
+        def _contrasts(xs, xa, p):
+            """[(d_s, d_a, weight [nbins])] whose weighted squares add up to the
+            scatter of the rows of process p"""
+            v = v_reps[:, :, p]
+            V = v_sum[:, p]
+            d_s = [xs[r] - xs[0] for r in range(1, k)]
+            d_a = [xa[r] - xa[0] for r in range(1, k)] if nmodel > 0 else None
+            if k == 2:
+                c = tf.math.divide_no_nan(v[0] * v[1], V)
+                return [(d_s[0], d_a[0] if nmodel > 0 else None, c)]
+            out = [
+                (d_s[r - 1], d_a[r - 1] if nmodel > 0 else None, v[r])
+                for r in range(1, k)
+            ]
+            m_s = tf.add_n([v[r][:, None] * d_s[r - 1] for r in range(1, k)])
+            m_a = None
+            if nmodel > 0:
+                m_a = tf.add_n(
+                    [
+                        tf.gather(v[r], bin_idx_m)[:, :, None] * d_a[r - 1]
+                        for r in range(1, k)
+                    ]
+                )
+            out.append((m_s, m_a, -tf.math.divide_no_nan(tf.ones_like(V), V)))
+            return out
 
+        def _accumulate(B, xs, xa, p, factor):
+            B_ss, B_aa_m, B_as_m = B
+            for d_s, d_a, w in _contrasts(xs, xa, p):
+                w = tf.constant(factor, dtype) * w
+                B_ss = B_ss + tf.matmul(d_s, d_s * w[:, None], transpose_a=True)
+                if nmodel > 0:
+                    w_m = tf.gather(w, bin_idx_m)[:, :, None]
+                    d_sm = tf.gather(d_s, bin_idx_m)
+                    B_aa_m = B_aa_m + tf.matmul(d_a, d_a * w_m, transpose_a=True)
+                    B_as_m = B_as_m + tf.matmul(d_a, d_sm * w_m, transpose_a=True)
+            return B_ss, B_aa_m, B_as_m
+
+        B = (B_ss, B_aa_m, B_as_m)
         for p in range(nproc):
             if not self.proc_has_split_var[p]:
                 continue
-            c_p = c_bp[:, p]
+            slopes = None
             if log_normal:
-                E0_p = _half_slope(0, p)
-                E1_p = _half_slope(1, p) if split else E0_p
-            else:
-                E0_p = E1_p = None
-
-            dz_s, dz_a = _diff_for_proc(state_z, p, E0_p, E1_p)
+                slopes = (
+                    [_slope(r, p) for r in range(k)] if split else [_slope(0, p)] * k
+                )
+            xs, xa = _rows_for_proc(state_z, p, slopes)
             if split:
-                d0_s, d0_a = _diff_for_proc(state_0, p, E0_p, E1_p)
-                del E0_p, E1_p
-                q_s = dz_s - d0_s
-                del dz_s
-                B_ss = B_ss + tf.matmul(d0_s, d0_s * c_p[:, None], transpose_a=True)
-                if nmodel > 0:
-                    c_pm = tf.gather(c_p, bin_idx_m)[:, :, None]
-                    d0_sm = tf.gather(d0_s, bin_idx_m)
-                    del d0_s
-                    q_a = dz_a - d0_a
-                    del dz_a
-                    q_sm = tf.gather(q_s, bin_idx_m)
-                    B_aa_m = (
-                        B_aa_m
-                        + tf.matmul(d0_a, d0_a * c_pm, transpose_a=True)
-                        + tf.constant(0.5, dtype)
-                        * tf.matmul(q_a, q_a * c_pm, transpose_a=True)
-                    )
-                    B_as_m = (
-                        B_as_m
-                        + tf.matmul(d0_a, d0_sm * c_pm, transpose_a=True)
-                        + tf.constant(0.5, dtype)
-                        * tf.matmul(q_a, q_sm * c_pm, transpose_a=True)
-                    )
-                    del d0_a, d0_sm, q_a, q_sm
-                else:
-                    del d0_s
-                B_ss = B_ss + tf.constant(0.5, dtype) * tf.matmul(
-                    q_s, q_s * c_p[:, None], transpose_a=True
-                )
-                del q_s
-            else:
-                del E0_p, E1_p
-                B_ss = B_ss + tf.constant(0.5, dtype) * tf.matmul(
-                    dz_s, dz_s * c_p[:, None], transpose_a=True
-                )
-                if nmodel > 0:
-                    c_pm = tf.gather(c_p, bin_idx_m)[:, :, None]
-                    dz_sm = tf.gather(dz_s, bin_idx_m)
-                    B_aa_m = B_aa_m + tf.constant(0.5, dtype) * tf.matmul(
-                        dz_a, dz_a * c_pm, transpose_a=True
-                    )
-                    B_as_m = B_as_m + tf.constant(0.5, dtype) * tf.matmul(
-                        dz_a, dz_sm * c_pm, transpose_a=True
-                    )
-                    del dz_a, dz_sm
-                del dz_s
+                xs0, xa0 = _rows_for_proc(state_0, p, slopes)
+                B = _accumulate(B, xs0, xa0, p, 1.0)
+                xs = [a - b for a, b in zip(xs, xs0)]
+                xa = [a - b for a, b in zip(xa, xa0)]
+                del xs0, xa0
+            B = _accumulate(B, xs, xa, p, 0.5)
+            del xs, xa, slopes
+        B_ss, B_aa_m, B_as_m = B
 
         del state_z, state_0
 

@@ -210,6 +210,13 @@ def _fisher(T, V):
 SMALL_NBINS = 60
 
 
+def leave_one_out(folds):
+    """[k, ...] sums over all the folds but one, of fold templates [k, ...]:
+    sample r lacks fold k - 1 - r (the order rabbit writes and reads)."""
+    folds = np.asarray(folds, dtype=float)
+    return folds.sum(0)[None] - folds[::-1]
+
+
 def make_folded_syst_toy(
     path,
     k=2,

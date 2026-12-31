@@ -1,5 +1,6 @@
 """Unit tests for rabbit.direct_hessian (analytical Hessian, Fisher, meat,
-k=2 split_meat) and tf-trust-exact final Hessian caching."""
+split_meat, for any number of MC-stat folds) and tf-trust-exact final Hessian
+caching."""
 
 import hist
 import numpy as np
@@ -16,7 +17,8 @@ def _rel_fro(A, B):
     return float(np.linalg.norm(A - B) / max(1e-30, np.linalg.norm(B)))
 
 
-def _make_abcd_tensor(tmp_path, extended=False, kfold=False, normal_syst=False):
+def _make_abcd_tensor(tmp_path, extended=False, kfold=0, normal_syst=False):
+    """`kfold`: number of MC-stat folds of the simulated processes (0: none)"""
     ax_pt = hist.axis.Regular(4, 26, 46, name="pt")
     ax_iso = hist.axis.Variable([0, 0.15, np.inf], name="relIso")
     ax_mt = hist.axis.Variable(
@@ -31,9 +33,10 @@ def _make_abcd_tensor(tmp_path, extended=False, kfold=False, normal_syst=False):
     tw.add_channel([ax_pt, ax_iso, ax_mt], "ch0")
 
     if kfold:
-        ax_f = hist.axis.Integer(0, 2, name="mcfold", flow=False)
-        sig_f = rng.uniform(40.0, 120.0, size=(2,) + shape)
-        bkg_f = rng.uniform(10.0, 30.0, size=(2,) + shape)
+        k = int(kfold)
+        ax_f = hist.axis.Integer(0, k, name="mcfold", flow=False)
+        sig_f = rng.uniform(40.0, 120.0, size=(k,) + shape) * (2.0 / k)
+        bkg_f = rng.uniform(10.0, 30.0, size=(k,) + shape) * (2.0 / k)
         fake_v = rng.uniform(15.0, 45.0, size=shape)
 
         def _fh(arr, var_scale=0.15):
@@ -60,8 +63,8 @@ def _make_abcd_tensor(tmp_path, extended=False, kfold=False, normal_syst=False):
         tw.add_norm_systematic("sig_norm", "Sig", "ch0", 1.05)
 
         # Split-logk systematic (fold-dependent variation)
-        h_up = _fh(sig_f * rng.uniform(1.02, 1.08, size=(2,) + shape), 0.25)
-        h_dn = _fh(sig_f * rng.uniform(0.93, 0.98, size=(2,) + shape), 0.25)
+        h_up = _fh(sig_f * rng.uniform(1.02, 1.08, size=(k,) + shape), 0.25)
+        h_dn = _fh(sig_f * rng.uniform(0.93, 0.98, size=(k,) + shape), 0.25)
         tw.add_systematic(
             [h_up, h_dn], "sig_shape", "Sig", "ch0", symmetrize=None, fold_axis="mcfold"
         )
@@ -152,20 +155,23 @@ def test_direct_hessian_matches_autodiff_abcd_models(
 
 
 @pytest.mark.parametrize(
-    "bound_form,chisq,freeze_one",
+    "k,bound_form,chisq,freeze_one",
     [
-        ("taper", False, False),
-        ("tanh", False, True),
-        ("taper", True, False),
-        ("tanh", True, True),
+        (2, "taper", False, False),
+        (2, "tanh", False, True),
+        (2, "taper", True, False),
+        (2, "tanh", True, True),
+        (3, "taper", False, True),
+        (4, "taper", True, False),
+        (8, "taper", False, False),
     ],
 )
 def test_direct_hessian_kfold_all_matrices_match_autodiff(
-    tmp_path, bound_form, chisq, freeze_one
+    tmp_path, k, bound_form, chisq, freeze_one
 ):
     from tests.test_sparse_fit import make_options
 
-    path = _make_abcd_tensor(tmp_path, extended=True, kfold=True)
+    path = _make_abcd_tensor(tmp_path, extended=True, kfold=k)
     indata = inputdata.FitInputData(str(path), None)
     pm = pmh.load_models(
         [["SmoothExtendedABCDIsoMT", "order:1", "Fake", "ch0"]], indata
@@ -191,6 +197,13 @@ def test_direct_hessian_kfold_all_matrices_match_autodiff(
     f.x.assign(x_pert)
     f._profile_beta()
 
+    _assert_all_matrices_match_autodiff(f)
+
+
+def _assert_all_matrices_match_autodiff(f):
+    """The direct Hessian (full and statistical block), meat, both Fisher forms
+    and the split meat of a k-fold fit against automatic differentiation."""
+    indata, pm = f.indata, f.param_model
     dh = f._get_direct_hessian()
     assert dh is not None
     assert dh.can_handle_split_meat()
@@ -227,6 +240,96 @@ def test_direct_hessian_kfold_all_matrices_match_autodiff(
     Bs_ref = f._hessian_from_hvp_batches(fn, np.arange(int(f.x.shape[0])), 64)
     Bs_ref = 0.5 * (Bs_ref + Bs_ref.T)
     assert _rel_fro(Bs_dir, Bs_ref) < 1e-10
+
+
+def _make_split_tensor(tmp_path, k, systematic_type, asymmetric):
+    """Two folded processes with several folded systematics of independent noise
+    in every fold (one with a few noisy bins, so that the bound acts), and a
+    process without MC-stat variance; symmetric or asymmetric tensor."""
+    nb = 9
+    ax = hist.axis.Regular(nb, 0.0, 1.0, name="x")
+    ax_f = hist.axis.Integer(0, k, name="mcfold", flow=False)
+    rng = np.random.default_rng(5)
+
+    def _fh(arr):  # [k, nb]
+        h = hist.Hist(ax, ax_f, storage=hist.storage.Weight())
+        h.values()[...] = arr.T
+        h.variances()[...] = np.abs(arr.T) * 0.3
+        return h
+
+    def _h(arr, var):
+        h = hist.Hist(ax, storage=hist.storage.Weight())
+        h.values()[...] = arr
+        h.variances()[...] = var
+        return h
+
+    a = rng.uniform(60.0, 100.0, size=(k, nb)) / k
+    b = rng.uniform(20.0, 40.0, size=(k, nb)) / k
+    fixed = rng.uniform(5.0, 15.0, size=nb)
+    tw = tensorwriter.TensorWriter(sparse=False, systematic_type=systematic_type)
+    tw.add_channel([ax], "ch0")
+    data = a.sum(0) + b.sum(0) + fixed + rng.normal(0.0, 5.0, nb)
+    tw.add_data(_h(data, data), "ch0")
+    tw.add_process(_fh(a), "A", "ch0", signal=True, fold_axis="mcfold")
+    tw.add_process(_fh(b), "B", "ch0", fold_axis="mcfold")
+    tw.add_process(_h(fixed, 0.0), "fixed", "ch0")
+    kw = {"symmetrize": None if asymmetric else "quadratic", "mirror": False}
+    for name, proc, nom, spread in (
+        ("s0", "A", a, 0.1),
+        ("s1", "A", a, 0.5),
+        ("s2", "B", b, 0.3),
+    ):
+        up = nom * (1.05 + spread * rng.uniform(-1.0, 1.0, size=(k, nb)))
+        dn = nom * (0.93 + spread * rng.uniform(-1.0, 1.0, size=(k, nb)))
+        tw.add_systematic(
+            [_fh(up), _fh(dn)], name, proc, "ch0", fold_axis="mcfold", **kw
+        )
+    tw.add_systematic(_h(1.1 * fixed, 0.0), "shared", "fixed", "ch0")
+    tw.add_norm_systematic("norm", ["A", "B"], "ch0", 1.04)
+    path = tmp_path / f"split_{k}_{systematic_type}_{int(asymmetric)}.hdf5"
+    tw.write(outfolder=str(path.parent), outfilename=path.name)
+    return path
+
+
+@pytest.mark.parametrize("k", [2, 3, 4, 8])
+@pytest.mark.parametrize("asymmetric", [False, True], ids=["sym", "asym"])
+@pytest.mark.parametrize(
+    "systematic_type,bound",
+    [("log_normal", 0.5), ("log_normal", 0.05), ("log_normal", 0.0), ("normal", 0.0)],
+)
+def test_direct_hessian_split_logk_matches_autodiff_for_any_k(
+    tmp_path, k, asymmetric, systematic_type, bound
+):
+    """Systematics with fold variations of their own in several processes: the
+    taper factor common to the replicas of a template couples their second
+    derivatives (k > 2)."""
+    from tests.test_sparse_fit import make_options
+
+    path = _make_split_tensor(tmp_path, k, systematic_type, asymmetric)
+    indata = inputdata.FitInputData(str(path), None)
+    pm = pmh.load_models([["Ones"]], indata)
+    opts = make_options(
+        binByBinStatType="gamma",
+        binByBinStatMode="lite",
+        mcStatDebias="kfold",
+        mcStatFoldBound=bound,
+        mcStatFoldBoundForm="taper",
+        hvpBatch=64,
+    )
+    f = rfitter.Fitter(indata, pm, opts, do_blinding=False)
+    f.set_nobs(indata.data_obs, variances=indata.data_var)
+    f.defaultassign()
+    assert f.n_folds == k and f.logk_folds is not None
+    assert indata.symmetric_tensor != asymmetric
+    rng = np.random.default_rng(29)
+    f.x.assign(f.x.numpy() + rng.normal(0.0, 0.7, size=f.x.shape))
+    f._profile_beta()
+    if bound == 0.05:  # the bound changes the predictions of the replicas
+        n = np.asarray(f._compute_replica_yields())
+        f.mcstat_fold_bound = 0.0
+        assert np.abs(np.asarray(f._compute_replica_yields()) / n - 1).max() > 1e-4
+        f.mcstat_fold_bound = bound
+    _assert_all_matrices_match_autodiff(f)
 
 
 def test_tf_trust_exact_caches_and_invalidates_final_hessian(tmp_path):
@@ -318,16 +421,40 @@ def test_tf_trust_exact_caches_and_invalidates_final_hessian(tmp_path):
     assert "_final_hess_state" not in f_frz.minimizer_result
 
 
-def test_direct_fisher_kfold_shared_normal_systematics(tmp_path):
-    """Non-split k-fold Poisson Fisher with additive (normal) systematics must
-    scale shared fold shifts by 1/k in _yields_bp as well as _jacobians."""
+def test_kfold_multifold_tanh_uses_autodiff(tmp_path):
+    """The common tanh bound couples replicas for k > 2."""
+    from tests.test_sparse_fit import make_options
+
+    path = _make_split_tensor(tmp_path, 3, "log_normal", asymmetric=False)
+    indata = inputdata.FitInputData(str(path), None)
+    pm = pmh.load_models([["Ones"]], indata)
+    opts = make_options(
+        mcStatDebias="kfold",
+        mcStatFoldBound=0.5,
+        mcStatFoldBoundForm="tanh",
+        binByBinStatType="gamma",
+        binByBinStatMode="lite",
+    )
+    f = rfitter.Fitter(indata, pm, opts, do_blinding=False)
+    f.set_nobs(indata.data_obs, variances=indata.data_var)
+    f.defaultassign()
+    assert f._get_direct_hessian() is None
+    assert np.isfinite(f.loss_val_grad_hess()[2]).all()
+    f.mcstat_fold_bound_form = "taper"
+    assert f._get_direct_hessian() is not None
+
+
+@pytest.mark.parametrize("k", [2, 4])
+def test_direct_fisher_kfold_shared_normal_systematics(tmp_path, k):
+    """Each full-normalization replica uses the full shared additive shift
+    in both the prediction and its Jacobian."""
     from tests.test_sparse_fit import make_options
 
     ax = hist.axis.Regular(4, 0.0, 4.0, name="x")
-    ax_f = hist.axis.Integer(0, 2, name="mcfold", flow=False)
+    ax_f = hist.axis.Integer(0, k, name="mcfold", flow=False)
     rng = np.random.default_rng(77)
-    sig_f = rng.uniform(40.0, 80.0, size=(4, 2))
-    bkg_f = rng.uniform(15.0, 30.0, size=(4, 2))
+    sig_f = rng.uniform(40.0, 80.0, size=(4, k))
+    bkg_f = rng.uniform(15.0, 30.0, size=(4, k))
 
     def _fh(arr):
         h = hist.Hist(ax, ax_f, storage=hist.storage.Weight())
@@ -343,7 +470,7 @@ def test_direct_fisher_kfold_shared_normal_systematics(tmp_path):
     tw.add_data(h_data, "ch0")
     tw.add_process(_fh(sig_f), "Sig", "ch0", signal=True, fold_axis="mcfold")
     tw.add_process(_fh(bkg_f), "Bkg", "ch0", fold_axis="mcfold")
-    # Shared (non-split) additive systematic -> logk_folds is None, add_s = 1/k
+    # Shared additive systematic, so there is no split logk tensor.
     h_sig_full = hist.Hist(ax, storage=hist.storage.Weight())
     h_sig_full.values()[...] = sig_f.sum(1)
     h_sig_full.variances()[...] = sig_f.sum(1) * 0.2
@@ -444,7 +571,7 @@ def test_mcstat_warm_start_gtol_floor_and_restore(tmp_path, monkeypatch):
     """Stage-1 ordinary-likelihood warm start floors gtol at 1e-3 and restores it."""
     from tests.test_sparse_fit import make_options
 
-    path = _make_abcd_tensor(tmp_path, extended=False, kfold=True)
+    path = _make_abcd_tensor(tmp_path, extended=False, kfold=2)
     indata = inputdata.FitInputData(str(path), None)
     pm = pmh.load_models([["Ones"]], indata)
 

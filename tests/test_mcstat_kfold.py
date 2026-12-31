@@ -1,15 +1,19 @@
 """Limited-MC-statistics de-biasing: the k-fold cross-fit (--mcStatDebias kfold).
 
-* k = 2: point, curvature and sandwich equal the numpy jackknife.
-* any k: the --covMode fisher curvature equals the complete pairwise
-  U-statistic A_k = k/(k-1) [F_full - sum_i F_i]. Over random fold splits of
-  one MC sample its mean is the continuous-M curvature and its variance falls
-  as 1/(k-1) (closed form); over an MC ensemble sigma(dif) is centred on
+* The objective is the delete-one jackknife k L_full - (k-1)/k sum_r L_r: it
+  equals that combination of the ordinary likelihoods of k + 1 tensors written
+  separately, from the full sample and from the k samples without one fold.
+* k = 2: point, curvature and sandwich equal the numpy two-half jackknife.
+* any k: the curvature equals the complete pairwise U-statistic
+  A_k = k/(k-1) [F_full - sum_i F_i], in either covMode. Over random fold splits
+  of one MC sample its mean is the continuous-M curvature and its variance
+  falls as 1/(k-1) (closed form); over an MC ensemble sigma(dif) is centred on
   sigma_inf.
 * Separately profiled jackknife terms, the compensator, the split-contrast
   meat and the Gauss-Newton marginal term against their closed forms.
 * Sparse-mode fold storage gives exactly the dense result; the writer's
-  per-fold variances and clipping; empty half templates.
+  per-fold variances and clipping, and its split logk, that of the samples
+  without one fold; empty replicas.
 """
 
 import hist
@@ -35,6 +39,7 @@ from tests.mcstat_helpers import (
     _write,
     degenerate_toy_arrays,
     fit_toy,
+    leave_one_out,
     make_folded_syst_toy,
     make_mcstat_moment_toy,
     make_small_fold_toy,
@@ -52,7 +57,6 @@ def make_twohalf_toy(
 ):
     """Degenerate toy whose two processes (flat, step) carry k MC-stat folds
     (add_process(fold_axis=...)); the full template is the sum of the folds.
-    k=2 is the two-half jackknife, k>2 the k-fold U-statistic.
     Returns (filename, arrays) as degenerate_toy_arrays(k)."""
     arr = degenerate_toy_arrays(k=k, seed=seed)
     ax = hist.axis.Regular(DEGEN_NBINS, 0.0, 1.0, name="x")
@@ -87,6 +91,12 @@ def make_folded_process_toy(
     return _write(tw, path, name)
 
 
+def replicas(folds):
+    """The leave-one-out templates at the full-sample normalization."""
+    k = len(folds)
+    return k / (k - 1.0) * leave_one_out(folds)
+
+
 def kfold_ustatistic(fold_templates, V):
     """Complete pairwise U-statistic curvature A_k = k/(k-1) [F_full - sum F_i]
     for per-fold templates [k][nbins, nparams] (full = sum of folds)."""
@@ -111,25 +121,26 @@ def twohalf_toy(tmp_path_factory):
 
 def split_meat_reference(F, y, V, th):
     """Closed-form split-contrast meat of a linear chisq fold fit whose terms
-    are (y - n_h)^2 / (2V) (no bin-by-bin stat: V = data variance; static
+    are (y - n_r)^2 / (2V) (no bin-by-bin stat: V = data variance; static
     normal-additive: V = data + sigma^2), F the fold templates [k, nbins,
     nproc] (unit weights: variances = values), at the point th. X(F) =
     d^2 L_cf / dx dF at the realized split z and at the mean split 0, L = X(0),
-    Q = X(z) - X(0), B = L C L^T + 1/2 Q C Q^T, C = diag(v) - v v^T / sum(v)."""
+    Q = X(z) - X(0), B = L C L^T + 1/2 Q C Q^T, C = diag(v) - v v^T / sum(v).
+    The full-sample term, the same for every fold, drops out (C 1 = 0)."""
     k, nb, nproc = F.shape
-    a, b = k // 2, k - k // 2
-    w_A, w_B = a / (2.0 * b), b / (2.0 * a)
 
     def mixed(F):
         X = np.zeros((nproc, k, nb, nproc))
-        for folds, size, c in ((range(a), a, -w_A), (range(a, k), b, -w_B)):
-            J = (k / size) * F[list(folds)].sum(0)  # [nb, nproc]
-            r = y - J @ th
-            for i in folds:
+        c, dJ = -(k - 1.0) / k, k / (k - 1.0)  # weight, d(replica) / d(fold)
+        for r, J in enumerate(replicas(F)):  # [nb, nproc]
+            res = y - J @ th
+            for i in range(k):
+                if i == k - 1 - r:  # the fold it lacks
+                    continue
                 for q in range(nproc):
-                    X[q, i, :, q] -= c * (k / size) * r / V
+                    X[q, i, :, q] -= c * dJ * res / V
                     for p in range(nproc):
-                        X[q, i, :, p] += c * J[:, q] * (k / size) * th[p] / V
+                        X[q, i, :, p] += c * J[:, q] * dJ * th[p] / V
         return X
 
     v = F
@@ -200,6 +211,132 @@ def test_twohalf_matches_numpy_reference(twohalf_toy):
     assert sigma(Cr_sand) == pytest.approx(sigma(C_sand), abs=1e-3)
     # the de-bias is active: the point moved away from the attenuated fit
     assert not np.allclose(x_cf, x_std, atol=1e-2)
+
+
+# ---------------------------------------------------------------------------
+# the objective: a jackknife of ordinary likelihoods
+# ---------------------------------------------------------------------------
+
+
+def _plain_objective(filename, outdir, *extra):
+    """The Fitter `rabbit_fit.py filename -t 0 *extra` builds, at its default
+    point with the data set (not minimized)."""
+    options = (
+        _driver()
+        .make_parser()
+        .parse_args([str(filename), "-o", str(outdir), "-t", "0", *extra])
+    )
+    indata = inputdata.FitInputData(str(filename), None)
+    pm = ph.load_models([["Mu"]], indata, **vars(options))
+    f = fitter.Fitter(indata, pm, options, do_blinding=False)
+    f.defaultassign()
+    f.set_nobs(indata.data_obs)
+    return f
+
+
+@pytest.mark.parametrize(
+    "bbb", [["--noBinByBinStat"], ["--binByBinStatType", "gamma"]], ids=["nobbb", "bbb"]
+)
+@pytest.mark.parametrize(
+    "systematic_type, sparse",
+    [("log_normal", False), ("log_normal", True), ("normal", False)],
+    ids=["log_normal", "log_normal-sparse", "normal"],
+)
+@pytest.mark.parametrize("k", [2, 3, 8])
+def test_objective_is_the_jackknife_of_ordinary_likelihoods(
+    k, systematic_type, sparse, bbb, tmp_path
+):
+    """The de-biased objective is k L_full - (k-1)/k sum_r L_r, with L_full and
+    L_r the ordinary (--mcStatDebias none) objectives of separate tensors: the
+    full sample, and the events of all the folds but one with weights k/(k-1),
+    nominal and variations alike. Loss, gradient and Hessian agree away from the
+    nominal point; the constraints, in every term, add up to one of each since
+    the weights add up to one. With (lite) bin-by-bin stat every term has the
+    full-sample kstat, set here through the variances of the separate tensors;
+    the compensator, which is not part of the jackknife, is subtracted."""
+    nb = 12
+    rng = np.random.default_rng(11)
+    ax = hist.axis.Regular(nb, 0.0, 1.0, name="x")
+    x = np.linspace(-0.5, 0.5, nb)
+    sig = split_into_folds(rng, rng.poisson(np.full(nb, 900.0)), k).astype(float)
+    bkg = split_into_folds(rng, rng.poisson(np.full(nb, 300.0)), k).astype(float)
+    # event-by-event noise in the variations: different in every fold
+    sig_up = np.stack([rng.poisson(f * (1 + 0.2 * x)) for f in sig]).astype(float)
+    bkg_up = np.stack([rng.poisson(f * (1 - 0.3 * x)) for f in bkg]).astype(float)
+    bkg_down = np.stack([rng.poisson(f * (1 + 0.2 * x)) for f in bkg]).astype(float)
+    data = rng.poisson(1200.0 * (1 + 0.05 * x)).astype(float)
+    ntot = (sig + bkg).sum((0,))
+
+    def write(name, scale=1.0, folded=False, select=None):
+        """The tensor of all the folds (select None) or of all but one"""
+
+        def h(folds, variances=None):
+            if folded:
+                return _fold_hist(ax, folds)
+            v = folds.sum(0) if select is None else scale * folds[select].sum(0)
+            return _hist1d(ax, v, variances)
+
+        def nominal(folds):
+            if folded or select is None:
+                return h(folds)
+            # the kstat of the full sample, (sum N)^2 / sum(sumw2), in every bin
+            n = scale * (sig + bkg)[select].sum(0)
+            return h(folds, folds.sum(0) * (n / ntot) ** 2)
+
+        tw = TensorWriter(sparse=sparse, systematic_type=systematic_type)
+        tw.add_channel([ax], "ch0")
+        tw.add_data(_hist1d(ax, data), "ch0")
+        kw = {"fold_axis": "mcfold"} if folded else {}
+        tw.add_process(nominal(sig), "sig", "ch0", signal=True, **kw)
+        tw.add_process(nominal(bkg), "bkg", "ch0", **kw)
+        tw.add_systematic(h(sig_up), "one", "sig", "ch0", kfactor=0.7, **kw)
+        tw.add_systematic(
+            [h(bkg_up), h(bkg_down)],
+            "pair",
+            "bkg",
+            "ch0",
+            mirror=False,
+            symmetrize="quadratic",
+            **kw,
+        )
+        return _write(tw, tmp_path, name)
+
+    names = ["sig", "one", "pairSymAvg", "pairSymDiff"]
+
+    def derivatives(f):
+        for n, v in zip(names, (1.1, 1.4, -0.8, 1.7)):
+            _set_param(f, n, v)
+        parms = [p.decode() if isinstance(p, bytes) else str(p) for p in f.parms]
+        order = [parms.index(n) for n in names]
+        val, g, h = (np.asarray(t) for t in f.loss_val_grad_hess())
+        if f.mcstat_bb_vref is not None:
+            with tf.GradientTape() as t:
+                comp = f._compute_mcstat_bb_compensator()
+            val = val - np.asarray(comp)
+            g = g - np.asarray(t.gradient(comp, f.x))
+            h = h - np.asarray(
+                f._scalar_hessian("compensator", f._compute_mcstat_bb_compensator)
+            )
+        return float(val), g[order], h[np.ix_(order, order)]
+
+    got = derivatives(
+        _plain_objective(
+            write("folds.hdf5", folded=True), tmp_path, "--mcStatDebias", "kfold", *bbb
+        )
+    )
+    plain = ("--mcStatDebias", "none", *bbb)
+    terms = [(k, _plain_objective(write("full.hdf5"), tmp_path, *plain))]
+    for f in range(k):
+        select = [i for i in range(k) if i != f]
+        fn = write(f"without_{f}.hdf5", scale=k / (k - 1.0), select=select)
+        terms.append((-(k - 1.0) / k, _plain_objective(fn, tmp_path, *plain)))
+    parts = [(w, derivatives(f)) for w, f in terms]
+    for i, g in enumerate(got):
+        ref = sum(w * p[i] for w, p in parts)
+        size = sum(abs(w) * np.max(np.abs(p[i])) for w, p in parts)
+        np.testing.assert_allclose(g, ref, rtol=0, atol=1e-11 * size)
+    # the de-biasing is not a small effect on these templates' curvature
+    assert np.abs(got[2] / parts[0][1][2] - 1.0).max() > 0.02
 
 
 # ---------------------------------------------------------------------------
@@ -388,48 +525,34 @@ def test_sparse_fold_debias_equals_dense(toy, tmp_path):
 
 
 @pytest.mark.parametrize("sparse", [False, True], ids=["dense", "sparse"])
-@pytest.mark.parametrize("k", [2, 3, 5])
+@pytest.mark.parametrize("k", [2, 3, 5, 8])
 def test_any_k_matches_numpy(k, sparse, tmp_path):
-    """Any k >= 2, odd included. The halves are G_A = first a = k//2 folds and
-    G_B = the other b = k - a, rescaled to full normalization, and the jackknife
-    L_cf = k^2/(2ab) L_full - a/(2b) L_A - b/(2a) L_B. Its Hessian is exactly the
-    symmetrized cross term J_A^T D J_B and its point solves
-    cross . x = 1/2 (J_A + J_B)^T D y; in fisher mode the curvature is the k-fold
-    U-statistic."""
+    """Any k >= 2, odd included. For a linear chisq fit the Hessian of the
+    objective, k L_full - (k-1)/k sum_r L_r, is exactly the k-fold U-statistic
+    U = k/(k-1) sum_{f != g} J_f^T D J_g of the fold templates J_f, in either
+    covMode; the replicas average to the full template J, so the point solves
+    U x = J^T D y."""
     fn, arr = make_small_fold_toy(tmp_path, k, sparse=sparse)
-    Ti = [np.stack([arr["folds"][0][i], arr["folds"][1][i]], 1) for i in range(k)]
+    F = np.stack(arr["folds"], -1)  # [k, nb, 2]
     y = arr["data"]
-    D = 1.0 / y
-    a, b = k // 2, k - k // 2
-    TA, TB, Tf = (k / a) * sum(Ti[:a]), (k / b) * sum(Ti[a:]), sum(Ti)
-    cross = 0.5 * (TA.T @ (D[:, None] * TB) + TB.T @ (D[:, None] * TA))
-    x_ref = np.linalg.solve(cross, 0.5 * (TA + TB).T @ (D * y))
-    Hfull = _fisher(Tf, y)
-
-    f = fit_toy(fn, tmp_path, *LINEAR_CHISQ, "--mcStatDebias", "kfold")
-    _, _, h = f.loss_val_grad_hess()
-    np.testing.assert_allclose(f.x.numpy(), x_ref, rtol=1e-6)
-    np.testing.assert_allclose(np.asarray(h), cross, rtol=1e-8)
-    Ci = np.linalg.inv(cross)
-    B = split_meat_reference(np.stack(arr["folds"], -1), y, y, f.x.numpy())
-    np.testing.assert_allclose(
-        np.asarray(f.cov_twohalf_sandwich(h)), Ci @ (Hfull + B) @ Ci, rtol=1e-6
-    )
-
-    f = fit_toy(
-        fn, tmp_path, *LINEAR_CHISQ, "--mcStatDebias", "kfold", "--covMode", "fisher"
-    )
-    _, _, h = f.loss_val_grad_hess()
-    U = kfold_ustatistic(Ti, y)
-    A = np.asarray(f.fisher_curvature(h))
-    np.testing.assert_allclose(A, U, rtol=1e-8)
+    U = kfold_ustatistic(list(F), y)
+    J = F.sum(0)
+    np.testing.assert_allclose(replicas(F).mean(0), J)
+    x_ref = np.linalg.solve(U, J.T @ (y / y))
     Ui = np.linalg.inv(U)
-    B = split_meat_reference(np.stack(arr["folds"], -1), y, y, f.x.numpy())
-    np.testing.assert_allclose(
-        np.asarray(f.cov_twohalf_sandwich(A, covMode="fisher")),
-        Ui @ (Hfull + B) @ Ui,
-        rtol=1e-6,
-    )
+    ref = Ui @ (_fisher(J, y) + split_meat_reference(F, y, y, x_ref)) @ Ui
+
+    for mode in ("observed", "fisher"):
+        f = fit_toy(
+            fn, tmp_path, *LINEAR_CHISQ, "--mcStatDebias", "kfold", "--covMode", mode
+        )
+        _, _, h = f.loss_val_grad_hess()
+        np.testing.assert_allclose(f.x.numpy(), x_ref, rtol=1e-6)
+        np.testing.assert_allclose(np.asarray(h), U, rtol=1e-8)
+        A = np.asarray(f.fisher_curvature(h)) if mode == "fisher" else np.asarray(h)
+        np.testing.assert_allclose(A, U, rtol=1e-8)
+        S = np.asarray(f.cov_twohalf_sandwich(A, covMode=mode))
+        np.testing.assert_allclose(S, ref, rtol=1e-6)
 
 
 @pytest.mark.parametrize("expect", [1.0, 2.0])
@@ -504,7 +627,8 @@ def test_sparse_fold_storage_follows_norm_sparsity(tmp_path):
 
 def _read_logk(fn):
     """(process names, syst names, hlogk [nbins, nproc, nsyst], hlogk_folds
-    [k, nbins, nproc, nsyst]) of a symmetric dense tensor."""
+    [k, nbins, nproc, nsyst]) of a symmetric dense tensor ([..., 2, nsyst] of an
+    asymmetric one)."""
     import h5py
 
     def read(d):
@@ -521,9 +645,9 @@ def _read_logk(fn):
 @pytest.mark.parametrize("symmetrize", ["linear", "quadratic"])
 def test_folded_pair_split_symmetrization(symmetrize, tmp_path):
     """A folded up/down pair with the 'linear'/'quadratic' symmetrization is split
-    into SymAvg and SymDiff in every fold, as for the full pair: per fold
+    into SymAvg and SymDiff in every leave-one-out sample, as for the full pair:
     SymAvg = (lu + ld) / 2 and SymDiff = c (lu - ld) / 2 (c = sqrt(3) for
-    quadratic) with lu = log(up/n), ld = -log(down/n) of that fold. The full
+    quadratic) with lu = log(up/n), ld = -log(down/n) of that sample. The full
     systematics are those of the pair without folds."""
     k, nb = 4, 30
     rng = np.random.default_rng(3)
@@ -557,7 +681,8 @@ def test_folded_pair_split_symmetrization(symmetrize, tmp_path):
     np.testing.assert_allclose(logk, logk_ref, rtol=1e-12)
 
     c = np.sqrt(3.0) if symmetrize == "quadratic" else 1.0
-    lu, ld = np.log(up / folds), -np.log(down / folds)
+    n = leave_one_out(folds)
+    lu, ld = np.log(leave_one_out(up) / n), -np.log(leave_one_out(down) / n)
     iavg, idiff = systs.index("pairSymAvg"), systs.index("pairSymDiff")
     np.testing.assert_allclose(logk_folds[:, :, 0, iavg], 0.5 * (lu + ld), rtol=1e-10)
     np.testing.assert_allclose(
@@ -565,12 +690,112 @@ def test_folded_pair_split_symmetrization(symmetrize, tmp_path):
     )
 
 
+@pytest.mark.parametrize("k", [2, 3, 5])
+@pytest.mark.parametrize(
+    "symmetrize, kfactor, as_difference, systematic_type",
+    [
+        ("mirror", 1.0, False, "log_normal"),
+        ("mirror", 0.4, True, "log_normal"),
+        ("average", 2.5, False, "log_normal"),
+        ("conservative", 1.0, False, "log_normal"),
+        ("linear", 0.4, True, "log_normal"),
+        ("quadratic", 1.7, False, "log_normal"),
+        (None, 0.6, False, "log_normal"),
+        ("mirror", 0.4, False, "normal"),
+        ("average", 1.0, True, "normal"),
+        (None, 1.0, False, "normal"),
+    ],
+)
+def test_split_logk_is_that_of_the_leave_one_out_samples(
+    symmetrize, kfactor, as_difference, systematic_type, k, tmp_path
+):
+    """The split logk [r] of a folded systematic is the logk the writer gives the
+    same systematic, with the same options, when only the events of
+    leave-one-out sample r are there: all the folds but fold k - 1 - r. The full
+    logk is that of all the events."""
+    nb = 7
+    rng = np.random.default_rng(19)
+    ax = hist.axis.Regular(nb, 0.0, 1.0, name="x")
+    x = np.linspace(-0.5, 0.5, nb)
+    folds = split_into_folds(rng, rng.poisson(np.full(nb, 900.0)), k).astype(float)
+    up = np.stack([rng.poisson(f * (1.05 + 0.2 * x)) for f in folds]).astype(float)
+    down = np.stack([rng.poisson(f * (0.93 + 0.1 * x)) for f in folds]).astype(float)
+    if as_difference:
+        up, down = up - folds, down - folds
+
+    def logk(name, keep=None):
+        def h(values):
+            if keep is None:
+                return _fold_hist(ax, values)
+            return _hist1d(ax, values[keep].sum(0), variances=folds[keep].sum(0))
+
+        kw = {"fold_axis": "mcfold"} if keep is None else {}
+        tw = TensorWriter(systematic_type=systematic_type)
+        tw.add_channel([ax], "ch0")
+        tw.add_data(_hist1d(ax, folds.sum(0)), "ch0")
+        tw.add_process(h(folds), "sig", "ch0", **kw)
+        if symmetrize == "mirror":
+            varied, opts = h(up), {}
+        else:
+            varied = [h(up), h(down)]
+            opts = {"mirror": False, "symmetrize": symmetrize}
+        tw.add_systematic(
+            varied,
+            "syst",
+            "sig",
+            "ch0",
+            kfactor=kfactor,
+            as_difference=as_difference,
+            **opts,
+            **kw,
+        )
+        return _read_logk(_write(tw, tmp_path, name))
+
+    _, systs, full, split = logk("folded.hdf5")
+    assert split.shape == (k, *full.shape)
+    _, systs_ref, ref, _ = logk("all.hdf5", list(range(k)))
+    assert systs == systs_ref
+    np.testing.assert_allclose(full, ref, rtol=1e-12)
+    for r in range(k):
+        keep = [f for f in range(k) if f != k - 1 - r]
+        _, systs_ref, ref, _ = logk(f"sample{r}.hdf5", keep)
+        assert systs == systs_ref
+        np.testing.assert_allclose(split[r], ref, rtol=1e-10, atol=1e-14)
+        scale = 1.0 if systematic_type == "log_normal" else (k - 1.0) / k
+        assert np.abs(split[r] - scale * full).max() > 1e-3
+
+
+def test_split_logk_of_single_folds_is_refused_for_more_than_two(tmp_path):
+    """For k > 2 the split logk used to be written per single fold, which the
+    jackknife cannot use: an input without the attribute that tells them apart
+    is refused. For k = 2 the two are the same, and such an input is read."""
+    import h5py
+
+    for k, sparse in ((2, False), (4, False), (4, True)):
+        fn = make_folded_syst_toy(tmp_path, k=k, sparse=sparse, nbins=6)
+        assert inputdata.FitInputData(fn, None).mcstat_fold_k == k
+        with h5py.File(fn, "r+") as h5:
+            assert h5.attrs["mcstat_fold_logk"] == "leave_one_out"
+            del h5.attrs["mcstat_fold_logk"]
+        if k == 2:
+            inputdata.FitInputData(fn, None)
+        else:
+            with pytest.raises(RuntimeError, match="Rewrite it"):
+                inputdata.FitInputData(fn, None)
+    # without folded systematics there is nothing to tell apart
+    fn = make_folded_process_toy(tmp_path, k=4, nbins=6)
+    with h5py.File(fn, "r+") as h5:
+        h5.attrs.pop("mcstat_fold_logk", None)
+    inputdata.FitInputData(fn, None)
+
+
+@pytest.mark.parametrize("k", [2, 4])
 @pytest.mark.parametrize("symmetrize", ["linear", "quadratic"])
-def test_folded_pair_split_symmetrization_sparse_equals_dense(symmetrize, tmp_path):
+def test_folded_pair_split_symmetrization_sparse_equals_dense(symmetrize, k, tmp_path):
     """The SymAvg and SymDiff systematics of a folded linear/quadratic pair give
-    the same fold predictions with sparse storage (per-fold delta against the
-    full logk) as with dense storage (per-fold logk)."""
-    k, nb = 2, 12
+    the same replica predictions with sparse storage (delta against the full
+    logk) as with dense storage (logk of each leave-one-out sample)."""
+    nb = 12
     rng = np.random.default_rng(9)
     ax = hist.axis.Regular(nb, 0.0, 1.0, name="x")
     folds = split_into_folds(rng, rng.poisson(np.full(nb, 500.0)), k).astype(float)
@@ -598,19 +823,20 @@ def test_folded_pair_split_symmetrization_sparse_equals_dense(symmetrize, tmp_pa
         f = _fold_fitter(_write(tw, tmp_path, name), tmp_path)
         _set_param(f, "pairSymAvg", 1.5)
         _set_param(f, "pairSymDiff", -2.0)
-        preds.append(np.asarray(f._compute_fold_yields(halves=False)))
-    assert np.abs(preds[0] / folds - 1.0).max() > 0.02
+        preds.append(np.asarray(f._compute_replica_yields()))
+    assert np.abs(preds[0] / replicas(folds) - 1.0).max() > 0.02
     np.testing.assert_allclose(preds[1], preds[0], rtol=1e-10)
 
 
 def test_folded_syst_has_no_fold_structure_where_the_process_has_none(tmp_path):
     """In the bins a folded process is written without fold structure (here a
     negative fold), and everywhere for an MC-stat-exempt process, a folded
-    systematic gets the full logk in every fold, so that the fold prediction
-    stays the full one / k at any value of the nuisance. So does a single fold
-    with too few effective MC events (here cancelling weights), whose own
-    variation would be the ratio of two noise-dominated sums. An empty fold has
-    no variation, as an empty full template."""
+    systematic gets the full logk in every leave-one-out sample, so that the
+    replicas stay the full prediction at any value of the nuisance. So does a
+    single sample with too few effective MC events (here cancelling weights),
+    whose own variation would be the ratio of two noise-dominated sums. An empty
+    sample has no variation, as an empty full template. Everywhere else the
+    samples have their own, also where one fold cancels or is empty."""
     k, nb, bad, low, empty = 4, 20, 7, 12, 15
     rng = np.random.default_rng(5)
     ax = hist.axis.Regular(nb, 0.0, 1.0, name="x")
@@ -631,9 +857,13 @@ def test_folded_syst_has_no_fold_structure_where_the_process_has_none(tmp_path):
     tw.add_channel([ax], "ch0")
     tw.add_data(_hist1d(ax, np.abs(folds).sum(0)), "ch0")
     variances = np.abs(folds)
-    folds[1, low] = 0.5  # a near-cancellation: kstat = 0.25 / 100
-    variances[1, low] = 100.0
-    folds[2, empty] = variances[2, empty] = 0.0  # an empty fold
+    # all the events in fold 0 but a near-cancellation in fold 1 (kstat
+    # 0.25 / 100), which is all that the sample without fold 0 has
+    folds[1, low], folds[2:, low] = 0.5, 0.0
+    variances[1, low], variances[2:, low] = 100.0, 0.0
+    # all the events in fold 0: the sample without it is empty
+    folds[1:, empty] = variances[1:, empty] = 0.0
+    up[1:, empty] = up[2:, low] = 0.0
     tw.add_process(fold_hist(folds, variances), "neg", "ch0", fold_axis="mcfold")
     # MC-stat-exempt: no MC-stat variance at all
     tw.add_process(
@@ -651,19 +881,18 @@ def test_folded_syst_has_no_fold_structure_where_the_process_has_none(tmp_path):
 
     ineg, iexempt = procs.index("neg"), procs.index("exempt")
     isyst = systs.index("tilt_neg")
-    # the flattened bin: every fold the full logk; elsewhere the folds differ
-    np.testing.assert_allclose(
-        logk_folds[:, bad, ineg, isyst], logk[bad, ineg, isyst], rtol=1e-12
-    )
-    others = np.arange(nb) != bad
+    # the variation of each sample; the last one lacks fold 0
+    with np.errstate(invalid="ignore"):
+        ref = np.log(leave_one_out(up) / leave_one_out(folds))
+    # the flattened bin: every sample the full logk; elsewhere they differ
+    ref[:, bad] = logk[bad, ineg, isyst]
+    # the sample with too few effective events: the full logk
+    ref[-1, low] = logk[low, ineg, isyst]
+    # an empty sample has no variation
+    ref[-1, empty] = 0.0
+    np.testing.assert_allclose(logk_folds[:, :, ineg, isyst], ref, rtol=1e-10)
+    others = ~np.isin(np.arange(nb), [bad, low, empty])
     assert np.all(np.ptp(logk_folds[:, others, ineg, isyst], axis=0) > 0)
-    # the fold with too few effective events: the full logk, the others their own
-    np.testing.assert_allclose(
-        logk_folds[1, low, ineg, isyst], logk[low, ineg, isyst], rtol=1e-12
-    )
-    assert np.all(logk_folds[[0, 2, 3], low, ineg, isyst] != logk[low, ineg, isyst])
-    # an empty fold has no variation
-    assert logk_folds[2, empty, ineg, isyst] == 0.0
     # the exempt process: every bin the full logk
     isyst = systs.index("tilt_exempt")
     np.testing.assert_allclose(
@@ -739,19 +968,17 @@ def test_jackknife_terms_are_separately_profiled(k, exempt, tmp_path):
     stat the profile of a term is exactly (y - n_X)^2 / (2 V), V = y + sigma^2,
     so the de-biased curvature is sum_X c_X J_X^T J_X / V: the noise floor is
     removed with the profiled weight 1/V. Sharing the full-sample beta instead
-    weighted the halves' MC deviations by 1/y (docs/mcstat/RESULTS.md §9u)."""
+    weighted the replicas' MC deviations by 1/y (docs/mcstat/RESULTS.md §9u)."""
     fn, arr = make_small_fold_toy(tmp_path, k, exempt=exempt)
     args = ["--chisqFit", "--allowNegativeParam", "--mcStatDebias", "kfold"]
     f = fit_toy(fn, tmp_path, *args, "--binByBinStatType", "normal-additive")
     y = arr["data"]
-    a, b = k // 2, k - k // 2
-    Ti = [np.stack([arr["folds"][0][i], arr["folds"][1][i]], 1) for i in range(k)]
-    TA, TB, Tf = (k / a) * sum(Ti[:a]), (k / b) * sum(Ti[a:]), sum(Ti)
+    F = np.stack(arr["folds"], -1)  # [k, nb, 2]
+    Tf = F.sum(0)
     V = y + Tf.sum(1)  # unit weights: sumw2 = sumw; the exempt process has none
-    w_full, w_A, w_B = f.jackknife_weights
-    H_ref = sum(
-        c * T.T @ (T / V[:, None]) for T, c in ((Tf, w_full), (TA, -w_A), (TB, -w_B))
-    )
+    w_full, w_loo = f.jackknife_weights
+    assert w_full - k * w_loo == pytest.approx(1.0)
+    H_ref = w_full * _fisher(Tf, V) - w_loo * sum(_fisher(T, V) for T in replicas(F))
     _, _, h = f.loss_val_grad_hess()
     np.testing.assert_allclose(np.asarray(h)[:2, :2], H_ref, rtol=1e-8)
 
@@ -844,7 +1071,7 @@ def test_split_meat_matches_the_closed_form(k, sparse, tmp_path):
     B_split = L C L^T + 1/2 Q C Q^T with C = diag(v) - v v^T / sum(v) the
     covariance of F given the full sample. For chisq with normal-additive
     bin-by-bin stat each separately profiled term is exactly
-    (y - n_h)^2 / (2V), so X is analytic. The Hessian-free rows agree."""
+    (y - n_r)^2 / (2V), so X is analytic. The Hessian-free rows agree."""
     fn, arr = make_small_fold_toy(tmp_path, k, sparse=sparse)
     args = ["--chisqFit", "--allowNegativeParam", "--mcStatDebias", "kfold"]
     f = fit_toy(fn, tmp_path, *args, "--binByBinStatType", "normal-additive")
@@ -864,7 +1091,7 @@ def test_split_meat_matches_the_closed_form(k, sparse, tmp_path):
 def test_writer_keeps_the_folds_consistent_with_the_clipped_template(sparse, tmp_path):
     """add_process clips a template at zero (unless allow_negative_expectation);
     the folds must keep summing to the stored full template, and no fold (so no
-    half prediction) may be negative: bins with a negative fold are written
+    replica) may be negative: bins with a negative fold are written
     without fold structure (folds = clipped full / k, no split variance), the
     same in dense and sparse mode. A folded process without any MC-stat variance
     is MC-stat-exempt, and `variances=` scales the per-fold variances by the
@@ -958,32 +1185,35 @@ def test_gauss_newton_includes_the_expected_marginal_variance_term(method, tmp_p
 
 
 # ---------------------------------------------------------------------------
-# empty half templates, unbalanced odd-k splits
+# empty replicas, unbalanced splits
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("k", [2, 4])
 @pytest.mark.parametrize("poisson", [False, True], ids=["chisq", "poisson"])
-def test_empty_half_template_keeps_the_gradient_finite(poisson, tmp_path):
-    """A process with MC events in a bin can have none in one fold half, so the
-    separately profiled half sees a zero template that is not masked (the
-    masks come from the full sample). The gamma full-mode profile divides kstat
-    by the template for its threshold; that must not turn the gradient NaN (WMass
-    rabbit#141 review). Bin 2: the background's folds are [4, 0]. For chisq also
-    a bin where the half is empty for every process."""
+def test_empty_replica_keeps_the_gradient_finite(poisson, k, tmp_path):
+    """A process with MC events in a bin can have all of them in one fold, so the
+    separately profiled replica without that fold sees a zero template that is
+    not masked (the masks come from the full sample). The gamma full-mode
+    profile divides kstat by the template for its threshold; that must not turn
+    the gradient NaN (WMass rabbit#141 review). Bin 2: the background's folds are
+    [4, 0, ...]. For chisq also a bin where the replica is empty for every
+    process."""
     nb = 6
     ax = hist.axis.Regular(nb, 0.0, 1.0, name="x")
-    sig = np.array([[200, 150, 100, 75, 50, 40], [200, 150, 100, 75, 50, 40]], float)
-    bkg = np.array([[30, 20, 4, 15, 10, 5], [30, 20, 0, 15, 10, 5]], float)
+    sig = np.tile(np.array([200, 150, 100, 75, 50, 40], float), (k, 1))
+    bkg = np.tile(np.array([30, 20, 4, 15, 10, 5], float), (k, 1))
+    bkg[1:, 2] = 0.0
     if not poisson:
-        sig[1, 4] = 0.0  # bin 4: half B empty for every process
-        bkg[1, 4] = 0.0
+        sig[1:, 4] = 0.0  # bin 4: all the events of every process in fold 0
+        bkg[1:, 4] = 0.0
     tw = TensorWriter(sparse=False)
     tw.add_channel([ax], "ch0")
     tw.add_data(_hist1d(ax, sig.sum(0) + bkg.sum(0)), "ch0")
     tw.add_process(_fold_hist(ax, sig), "sig", "ch0", signal=True, fold_axis="mcfold")
     tw.add_process(_fold_hist(ax, bkg), "bkg", "ch0", fold_axis="mcfold")
     tw.add_norm_systematic("bkg_norm", "bkg", "ch0", 1.1)
-    fn = _write(tw, tmp_path, f"empty_half_{int(poisson)}.hdf5")
+    fn = _write(tw, tmp_path, f"empty_replica_{int(poisson)}.hdf5")
     for bbb in (
         ["--binByBinStatType", "gamma", "--binByBinStatMode", "full"],
         ["--binByBinStatType", "gamma"],
@@ -1005,22 +1235,27 @@ def test_empty_half_template_keeps_the_gradient_finite(poisson, tmp_path):
         assert np.all(np.isfinite(np.asarray(grad))), bbb
 
 
-def test_poisson_fold_fit_refuses_data_in_an_empty_half(tmp_path):
-    """A bin where one fold half has no template for any process predicts zero
-    events in that half at any parameter values: a Poisson fold fit cannot
+@pytest.mark.parametrize("k", [2, 4])
+def test_poisson_fold_fit_refuses_data_in_an_empty_replica(k, tmp_path):
+    """A bin whose events are all in one fold, for every process, is empty in the
+    replica without that fold, at any parameter values: a Poisson fold fit cannot
     accommodate data there and refuses it explicitly (the folds depend only on
-    the simulation). No data in the bin, or a chisq fit, is fine."""
+    the simulation). No data in the bin, or a chisq fit, is fine; so are events
+    in two folds, for k > 2."""
     nb = 4
     ax = hist.axis.Regular(nb, 0.0, 1.0, name="x")
-    sig = np.array([[100, 80, 5, 40], [100, 80, 0, 40]], float)
-    bkg = np.array([[20, 10, 3, 5], [20, 10, 0, 5]], float)
+    sig = np.tile(np.array([100, 80, 5, 40], float), (k, 1))
+    bkg = np.tile(np.array([20, 10, 3, 5], float), (k, 1))
+    sig[1:, 2] = bkg[1:, 2] = 0.0
+    if k > 2:
+        sig[2:, 3] = bkg[2:, 3] = 0.0  # events in folds 0 and 1: no empty replica
     tw = TensorWriter(sparse=False)
     tw.add_channel([ax], "ch0")
     data = sig.sum(0) + bkg.sum(0)
     tw.add_data(_hist1d(ax, data), "ch0")
     tw.add_process(_fold_hist(ax, sig), "sig", "ch0", signal=True, fold_axis="mcfold")
     tw.add_process(_fold_hist(ax, bkg), "bkg", "ch0", fold_axis="mcfold")
-    fn = _write(tw, tmp_path, "empty_half_data.hdf5")
+    fn = _write(tw, tmp_path, "empty_replica_data.hdf5")
 
     def make(*extra):
         options = (
@@ -1046,13 +1281,13 @@ def test_poisson_fold_fit_refuses_data_in_an_empty_half(tmp_path):
         return f, indata
 
     f, indata = make()
-    with pytest.raises(RuntimeError, match="no MC-stat template in one fold half"):
+    with pytest.raises(RuntimeError, match="all their MC events in one fold"):
         f.set_nobs(indata.data_obs)
     empty = data.copy()
     empty[2] = 0.0
     f.set_nobs(tf.constant(empty))  # no data in that bin: fine
     f, indata = make("--chisqFit")
-    f.set_nobs(indata.data_obs)  # chisq: the half term stays finite
+    f.set_nobs(indata.data_obs)  # chisq: the replica's term stays finite
 
 
 @pytest.mark.parametrize(
@@ -1063,11 +1298,10 @@ def test_poisson_fold_fit_refuses_data_in_an_empty_half(tmp_path):
     ],
     ids=["gamma-full", "gamma-lite"],
 )
-def test_split_meat_stays_finite_for_odd_k_unbalanced_folds(bbb, tmp_path):
-    """With odd k the reflected split (F_i -> 2 mean(F) - F_i) can make a half
-    prediction negative, e.g. folds [5, 1, 0]: half A = 2 * 6 - 3 * 5 = -3, which
-    a Poisson fit cannot evaluate. The split meat's second point is the mean
-    split, whose halves are the full prediction: finite for any k."""
+def test_split_meat_stays_finite_for_unbalanced_folds(bbb, tmp_path):
+    """The split meat is evaluated at the realized split, here with strongly
+    unbalanced folds ([5, 1, 0] events) in one bin of the background, and at the
+    mean split, whose replicas are the full prediction: finite for any k."""
     nb, k = 4, 3
     ax = hist.axis.Regular(nb, 0.0, 1.0, name="x")
     sig = np.array([[50, 40, 30, 20], [50, 40, 30, 20], [50, 40, 30, 20]], float)
@@ -1078,7 +1312,7 @@ def test_split_meat_stays_finite_for_odd_k_unbalanced_folds(bbb, tmp_path):
     tw.add_process(_fold_hist(ax, sig), "sig", "ch0", signal=True, fold_axis="mcfold")
     tw.add_process(_fold_hist(ax, bkg), "bkg", "ch0", fold_axis="mcfold")
     tw.add_norm_systematic("bkg_norm", "bkg", "ch0", 1.1)
-    fn = _write(tw, tmp_path, "odd_k_unbalanced.hdf5")
+    fn = _write(tw, tmp_path, "unbalanced.hdf5")
     f = fit_toy(fn, tmp_path, "--mcStatDebias", "kfold", *bbb)
     B = np.asarray(f.mcstat_split_meat())
     assert np.all(np.isfinite(B))
