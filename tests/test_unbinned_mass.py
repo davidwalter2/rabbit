@@ -238,7 +238,7 @@ def cov_from_fitter(f):
 # ---------------------------------------------------------------------------
 # 1. objective identity
 # ---------------------------------------------------------------------------
-def test_identity(args, card, model):
+def check_identity(args, card, model):
     print(f"\n=== 1. objective identity vs cf_masslik_fit.MassNLL ({model}) ===")
     f = make_fitter(card)
     term = f.indata.unbinned_terms[0]
@@ -297,7 +297,7 @@ def test_identity(args, card, model):
 # ---------------------------------------------------------------------------
 # 2. gradient vs finite differences
 # ---------------------------------------------------------------------------
-def test_gradient(args, card):
+def check_gradient(args, card):
     print("\n=== 2. gradient vs central finite differences ===")
     f = make_fitter(card)
     names = list(f.parms.astype(str))
@@ -323,7 +323,7 @@ def test_gradient(args, card):
 # ---------------------------------------------------------------------------
 # 3. the fit
 # ---------------------------------------------------------------------------
-def test_fit(args, card, model):
+def check_fit(args, card, model):
     print(f"\n=== 3. rabbit fit ({model}) ===")
     f = make_fitter(card, minimizerMethod=args.minimizer)
     names = list(f.parms.astype(str))
@@ -469,7 +469,7 @@ def _trust_exact(nll_fn, x0, npar):
     return res, g, h
 
 
-def test_breit_wigner(args):
+def check_breit_wigner(args):
     print("\n=== 4. Breit-Wigner kernel ===")
     from scipy.special import voigt_profile
 
@@ -573,7 +573,7 @@ def test_breit_wigner(args):
 # ---------------------------------------------------------------------------
 # 5. Bernstein background
 # ---------------------------------------------------------------------------
-def test_bernstein():
+def check_bernstein():
     print("\n=== 5. Bernstein background pdf ===")
     rng = np.random.default_rng(3)
     ok = True
@@ -608,7 +608,7 @@ def test_bernstein():
 # ---------------------------------------------------------------------------
 # 6. sparse per-candidate parameter dependence
 # ---------------------------------------------------------------------------
-def test_jacobian_rows():
+def check_jacobian_rows():
     print("\n=== 6. sparse D rows: m_i(theta) = m_i^0 + D_i theta ===")
     rng = np.random.default_rng(5)
     n, nt, ntheta = 500, 128, 3
@@ -686,7 +686,7 @@ def test_jacobian_rows():
 # ---------------------------------------------------------------------------
 # 7. two channels in one datacard, sharing parameters
 # ---------------------------------------------------------------------------
-def test_two_channels(args, card):
+def check_two_channels(args, card):
     """Split one term's candidates into two terms sharing the same parameters.
 
     This is the multi-channel case of the design (several resonance channels in
@@ -779,7 +779,7 @@ def test_two_channels(args, card):
 # ---------------------------------------------------------------------------
 # 8. Gaussian priors on unbinned parameters
 # ---------------------------------------------------------------------------
-def test_priors(args):
+def check_priors(args):
     """A prior declared with the term must act as 0.5 ((p - mu) / sigma)^2.
 
     Priors travel with the term (``param_prior_sigmas`` / ``param_prior_means``
@@ -886,7 +886,7 @@ def _write_read(term, datasets, tmpdir):
     return back[0]
 
 
-def test_background_roundtrip():
+def check_background_roundtrip():
     """Every background kind must survive the datacard.
 
     ``config()`` is only ever consumed by ``_make_background``, which splats
@@ -941,7 +941,7 @@ def test_background_roundtrip():
 # ---------------------------------------------------------------------------
 # 10. phik_grid is pinned to the exported sigma and tau grid
 # ---------------------------------------------------------------------------
-def test_phik_grid_guard():
+def check_phik_grid_guard():
     """``phik_grid`` must be refused where it cannot be right.
 
     The pre-interpolated ``(n, nt)`` kernel CF is evaluated at
@@ -1003,7 +1003,7 @@ def test_phik_grid_guard():
 
 
 # ---------------------------------------------------------------------------
-def parse_args():
+def parse_args(argv=None):
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -1030,13 +1030,17 @@ def parse_args():
     p.add_argument(
         "--only", default=None, help="comma separated subset of tests to run (1..10)"
     )
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 def main():
     args = parse_args()
     tf.config.threading.set_intra_op_parallelism_threads(args.threads)
     tf.config.threading.set_inter_op_parallelism_threads(max(1, args.threads // 8))
+    run_checks(args)
+
+
+def run_checks(args):
     args.tag = "full" if args.full else f"n{args.maxn}k{args.maxk}"
     # the 1-bin dummy channel contributes a constant Poisson term with Asimov
     # data (nobs = nexp = 1): -nobs (log nexp - log nobs) + nexp - nobs = 0
@@ -1065,29 +1069,29 @@ def main():
                 os.path.join(args.workdir, f"unbinned_{args.tag}_{model}.hdf5"),
             )
         if "1" in which:
-            results["1 identity (families)"] = test_identity(
+            results["1 identity (families)"] = check_identity(
                 args, cards["families"], "families"
             )
-            results["1 identity (r)"] = test_identity(args, cards["r"], "r")
+            results["1 identity (r)"] = check_identity(args, cards["r"], "r")
         if "2" in which:
-            results["2 gradient"] = test_gradient(args, cards["families"])
+            results["2 gradient"] = check_gradient(args, cards["families"])
         if "3" in which:
-            results["3 fit (families)"] = test_fit(args, cards["families"], "families")
-            results["3 fit (r)"] = test_fit(args, cards["r"], "r")
+            results["3 fit (families)"] = check_fit(args, cards["families"], "families")
+            results["3 fit (r)"] = check_fit(args, cards["r"], "r")
         if "7" in which:
-            results["7 two channels"] = test_two_channels(args, cards["families"])
+            results["7 two channels"] = check_two_channels(args, cards["families"])
         if "8" in which:
-            results["8 gaussian priors"] = test_priors(args)
+            results["8 gaussian priors"] = check_priors(args)
     if "4" in which:
-        results["4 breit-wigner"] = test_breit_wigner(args)
+        results["4 breit-wigner"] = check_breit_wigner(args)
     if "5" in which:
-        results["5 bernstein"] = test_bernstein()
+        results["5 bernstein"] = check_bernstein()
     if "6" in which:
-        results["6 sparse D rows"] = test_jacobian_rows()
+        results["6 sparse D rows"] = check_jacobian_rows()
     if "9" in which:
-        results["9 background round trip"] = test_background_roundtrip()
+        results["9 background round trip"] = check_background_roundtrip()
     if "10" in which:
-        results["10 phik_grid guards"] = test_phik_grid_guard()
+        results["10 phik_grid guards"] = check_phik_grid_guard()
 
     print("\n=== summary ===")
     for k, v in results.items():
@@ -1097,6 +1101,24 @@ def main():
     if not all(results.values()):
         raise SystemExit("SOME CHECKS FAILED")
     print("\nALL CHECKS PASSED")
+
+
+def test_unbinned_kernels_and_backgrounds():
+    run_checks(parse_args(["--only", "4,5,6,9,10"]))
+
+
+def test_unbinned_mass_reference():
+    import pytest
+
+    args = parse_args(["--only", "1,2,3,7,8"])
+    for path in (
+        args.pairs_cache,
+        args.kernel_cache,
+        os.path.join(REF_DIR, "cf_masslik_fit.py"),
+    ):
+        if not os.path.isfile(path):
+            pytest.skip(f"J/psi reference input unavailable: {path}")
+    run_checks(args)
 
 
 if __name__ == "__main__":
