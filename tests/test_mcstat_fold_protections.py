@@ -480,7 +480,7 @@ def test_noisy_additive_fold_templates_take_the_shared_logk(scale, tmp_path):
     assert np.abs(n_r[:, 1:] - full[None, 1:]).max() > scale
 
 
-def make_unequal_additive_fold_toy(path):
+def make_unequal_additive_fold_toy(path, sparse=False):
     """'sig' with k = 3 unequal folds [60, 30, 10] per bin and additive
     ('normal') variations: a folded 'shift' of +3 events in total split evenly
     (fold deviation 0 from the shared variation), and a folded 'noisy' whose
@@ -491,7 +491,7 @@ def make_unequal_additive_fold_toy(path):
     nb, k = 2, 3
     folds = np.tile(np.array([[60.0], [30.0], [10.0]]), (1, nb))
     ax = hist.axis.Regular(nb, 0.0, 1.0, name="x")
-    tw = TensorWriter(systematic_type="normal")
+    tw = TensorWriter(systematic_type="normal", sparse=sparse)
     tw.add_channel([ax], "ch0")
     tw.add_data(_hist1d(ax, folds.sum(0)), "ch0")
     tw.add_process(_fold_hist(ax, folds), "sig", "ch0", signal=True, fold_axis="mcfold")
@@ -505,14 +505,15 @@ def make_unequal_additive_fold_toy(path):
     return _write(tw, path, "additive_unequal_folds.hdf5")
 
 
-def test_noisy_additive_fold_templates_with_unequal_folds(tmp_path):
+@pytest.mark.parametrize("sparse", [False, True])
+def test_noisy_additive_fold_templates_with_unequal_folds(tmp_path, sparse):
     """k = 3 and unequal folds: the additive variation split evenly is not
     flagged, the bin with a deviation norm of 0.127 is. The variation of each
     replica is then the full one (the shared variation, (k-1)/k of the full one,
     rescaled), there and for the evenly split variation."""
-    fn = make_unequal_additive_fold_toy(tmp_path)
+    fn = make_unequal_additive_fold_toy(tmp_path, sparse)
     f = _fold_fitter(fn, tmp_path, "--mcStatFoldMaxDeviation", "0.1")
-    flags = np.asarray(f.mcstat_fold_shared_templates)[: f.indata.nbins, 0]
+    flags = np.asarray(f.mcstat_fold_shared_templates).reshape(-1)[: f.indata.nbins]
     assert flags.tolist() == [False, True]
 
     def yields(syst, theta):
@@ -653,8 +654,8 @@ def make_low_kstat_toy(path, folded, systematic_type="log_normal", k=3, sparse=F
 
 @pytest.mark.parametrize(
     "systematic_type, sparse",
-    [("log_normal", False), ("normal", False), ("log_normal", True)],
-    ids=["log_normal", "normal", "log_normal-sparse"],
+    [("log_normal", False), ("normal", False), ("log_normal", True), ("normal", True)],
+    ids=["log_normal", "normal", "log_normal-sparse", "normal-sparse"],
 )
 def test_low_kstat_opt_out_equals_a_process_without_folds(
     systematic_type, sparse, tmp_path

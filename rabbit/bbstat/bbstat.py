@@ -513,17 +513,19 @@ class BinByBinStat:
             return True
         return self.proc_zero_var_mask is not None
 
-    def _dynamic_variance(self, norm):
+    def _dynamic_variance(self, norm, sumw2=None):
         """Per-bin MC-stat variance at the current per-process yields.
 
         Each process keeps its nominal relative variance
         ``sumw2 / sumw²``, so ``V = Σ_p sumw2_p · (n_p / sumw_p)²``. An
         entry with ``sumw == 0`` but ``sumw2 > 0`` keeps its nominal
         absolute variance. Zero-variance processes contribute nothing.
+        Pass sumw2 to restrict the variance to the part split into MC folds.
         """
         nrows = norm.shape[0]
         sumw = self.indata.sumw[:nrows]
-        sumw2 = self.indata.sumw2[:nrows]
+        if sumw2 is None:
+            sumw2 = self.indata.sumw2[:nrows]
         nonzero = sumw != 0.0
         ratio = tf.where(
             nonzero, norm / tf.where(nonzero, sumw, tf.ones_like(sumw)), 1.0
@@ -662,6 +664,14 @@ class BinByBinStat:
             # Real-bins slices used by every type×mode branch below.
             kstat = self.kstat[: self.indata.nbins]
             betamask = self.betamask[: self.indata.nbins]
+            if (
+                self.binByBinStatMode == "lite"
+                and self.binByBinStatType != "normal-additive"
+            ):
+                # A leave-one-out sample can be empty even with finite
+                # full-sample variance. Its multiplicative beta is unconstrained
+                # by the data and stays at its auxiliary measurement.
+                betamask = betamask | (n_active == 0.0)
             varbeta = self.varbeta[: self.indata.nbins]
             if self.dynamic:
                 sbeta_profile = sbeta_dyn[: self.indata.nbins]

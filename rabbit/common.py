@@ -62,10 +62,23 @@ def leave_one_out_weights(k):
     holds all the folds but fold k - 1 - r. With this order the two samples of
     k = 2 are the folds themselves.
 
-    The one definition of the samples, shared by the TensorWriter, which writes
-    the systematic variations of each sample, and the Fitter, which builds their
-    nominal templates."""
+    The writer and fitter use this small matrix for k <= 8 and exclusive
+    cumulative sums in the same order for larger k."""
     return 1.0 - np.eye(k)[::-1]
+
+
+def leave_one_out_sums(folds):
+    """Sum all but fold k-1-r for each r, without subtracting a dominant fold
+    from a rounded total. Keep the small dense contraction for common k."""
+    k = len(folds)
+    if k == 2:
+        return folds
+    if k <= 8:
+        return leave_one_out_weights(k) @ folds
+    out = np.zeros_like(folds)
+    np.cumsum(folds[:-1], axis=0, out=out[1:])
+    out[:-1] += np.cumsum(folds[:0:-1], axis=0)[::-1]
+    return out[::-1]
 
 
 def load_class_from_module(class_name, class_module_dict, base_dir):
