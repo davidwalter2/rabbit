@@ -800,10 +800,14 @@ def common_parser():
         "--allowNegativeParam for POIs; rabbit's default x^2 transform cancels the "
         "correction). 'kfold' is the cross-fit (jackknife) method "
         "(general / nonlinear-safe) on MC-stat fold templates, written with "
-        "TensorWriter.add_process(..., fold_axis=...): the number of folds k (any "
-        "k >= 2; k = 2 is the two-half jackknife) is inferred from the size of "
-        "that axis, so there is nothing to choose here; the k-fold averaging over all fold pairs is realized in "
-        "--covMode fisher. The fold axis must assign each GENERATED event (with all "
+        "TensorWriter.add_process(..., fold_axis=...): the delete-one jackknife "
+        "k L_full - (k-1)/k sum_f L_(-f), L_(-f) the likelihood with the templates "
+        "of all the simulated events but those of fold f. The number of folds k "
+        "(any k >= 2; k = 2 is the two-half jackknife) is inferred from the size "
+        "of that axis, so there is nothing to choose here. More folds reduce the "
+        "noise of the noise-floor estimate, whose part from the split of the "
+        "events falls as 1/(k-1), and cost k + 1 instead of 3 terms per "
+        "evaluation. The fold axis must assign each GENERATED event (with all "
         "of its oversampled copies) to one fold, independently of the fitted "
         "observables; the writer cannot check this. Fold templates cost k times "
         "the nominal templates in the input (dense [k, nbins, nproc], or k times "
@@ -831,15 +835,17 @@ def common_parser():
         "--mcStatFoldBound",
         default=0.0,
         type=float,
-        help="--mcStatDebias kfold with per-fold systematic variations (split logk, "
-        "log_normal systematics): scale kappa of the bound on the deviation x of "
-        "each fold's exponent from the full-sample one, per (fold, bin, process). "
-        "The jackknife objective, a bias correction valid for small x, is "
-        "otherwise unbounded below where a fold template outgrows the full one (a "
+        help="--mcStatDebias kfold with systematic variations split over the folds "
+        "(split logk, log_normal systematics): scale kappa of the bound on the "
+        "deviations x of the exponents of the k leave-one-out templates from the "
+        "full-sample one, per (bin, process): their size is the jackknife "
+        "estimate of the exponent's MC-stat uncertainty, for k = 2 |x| of each "
+        "half. The jackknife objective, a bias correction valid for small x, is "
+        "otherwise unbounded below where such a template outgrows the full one (a "
         "few MC events with large weights in one fold); the bound keeps its "
         "expectation term bounded below (its log terms still diverge where a "
-        "half's prediction vanishes, as for the nominal folds alone). Value, "
-        "gradient and curvature at the nominal point are unchanged, and at "
+        "leave-one-out prediction vanishes, as for the nominal folds alone). "
+        "Value, gradient and curvature at the nominal point are unchanged, and at "
         "x << kappa the change is of order x^3 / kappa^2 "
         "(docs/mcstat/RABBIT_MCSTAT_DESIGN.md §2a). 0, the default, disables it; "
         "0.5 bounds the W-mass fits.",
@@ -848,17 +854,18 @@ def common_parser():
         "--mcStatFoldMaxDeviation",
         default=0.0,
         type=float,
-        help="--mcStatDebias kfold with per-fold systematic variations (split logk): "
-        "the (bin, process) templates whose fold deviation norm, the largest over "
-        "the folds of |logk_fold - logk|_2 over all systematics (an asymmetric "
-        "systematic contributing |delta logkavg| + |delta logkhalfdiff|), exceeds "
-        "this take the shared logk (the full-sample variation in every fold). "
-        "Along any combination of nuisances a fold's exponent deviates by at most "
-        "that norm times |theta|; above it the jackknife's noise-floor estimate is "
-        "not reliable (templates of a few MC events with large weights), and the "
-        "fit can drift along such directions. For normal systematics the deviation "
-        "of a fold's additive variation is taken relative to the fold-scale "
-        "nominal, (k logk_fold - logk) / |nominal|; for log_normal an empty fold "
+        help="--mcStatDebias kfold with systematic variations split over the folds "
+        "(split logk): the (bin, process) templates whose fold deviation norm "
+        "exceeds this take the shared logk (the full-sample variation) in every "
+        "leave-one-out sample. The norm is sqrt(k-1) times the largest over these "
+        "samples of |logk_sample - logk|_2 over all systematics (an asymmetric "
+        "systematic contributing |delta logkavg| + |delta logkhalfdiff|): the "
+        "relative MC-stat uncertainty of the template's variations, for any "
+        "number of folds k (k = 2: the deviation of a half). Above it the "
+        "jackknife's noise-floor estimate is not reliable (templates of a few MC "
+        "events with large weights), and the fit can drift along such directions. "
+        "For normal systematics the deviation of an additive variation is taken "
+        "relative to the nominal of its sample; for log_normal an empty sample "
         "does not count. The decision depends on the "
         "templates only; the number of templates concerned is logged. 0, the "
         "default, disables it; 0.1 is used for the W-mass fits.",
@@ -877,18 +884,19 @@ def common_parser():
         "which the jackknife cannot correct and which makes the objective "
         "unbounded below. Not to be confused with the TensorWriter's "
         "mcstat_fold_min_kstat (default 3), which gives a folded systematic the "
-        "full variation in the single folds with too few events and leaves the "
-        "nominal folds alone. 0 disables it. Default 0.",
+        "full variation in the single leave-one-out samples with too few events "
+        "and leaves the nominal folds alone. 0 disables it. Default 0.",
     )
     parser.add_argument(
         "--mcStatFoldBoundForm",
         default="taper",
         choices=["taper", "tanh"],
-        help="Form of the --mcStatFoldBound bound: 'taper' x / (1 + x^2 / kappa^2), "
-        "which hands a fold back to the full-sample variation (the shared logk) "
-        "for |x| >> kappa, so that far out the template enters as with a shared "
-        "systematic; "
-        "'tanh' kappa tanh(x / kappa), which keeps the deviation at kappa and makes "
+        help="Form of the --mcStatFoldBound bound, a common factor for the "
+        "deviations of the leave-one-out templates of size s: 'taper' "
+        "1 / (1 + s^2 / kappa^2), which hands them back to the full-sample "
+        "variation (the shared logk) for s >> kappa, so that far out the template "
+        "enters as with a shared systematic; "
+        "'tanh' kappa / s tanh(s / kappa), which keeps the size at kappa and makes "
         "the fit favour templates held there (kept for comparison). Default "
         "'taper'.",
     )

@@ -66,25 +66,27 @@ def test_adjusted_scans_follow_the_sandwich(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("k", [2, 3])
+@pytest.mark.parametrize("k", [2, 3, 8])
 def test_gof_statistic_and_reference(k, tmp_path):
     """The goodness-of-fit statistic is 2 * reduced_nll() of the de-biased
     objective at its minimum, bin-by-bin stat included, as for an ordinary fit.
     For a chisq data term without bin-by-bin stat it is exactly the cross-fit
-    chi2 sum_b (y-n_A)(y-n_B)/V, for any k, and its reference mean is
-    nbins - p (the MC fluctuations cancel). With bin-by-bin stat the profiled
-    beta leaves the fraction s_b ~ 1/(1+rho_b) of a residual, and the reference
-    mean becomes sum_b s_b - p (each jackknife term separately profiled)."""
+    chi2 k/(k-1) sum_{f != g} sum_b (y/k - n_f) (y/k - n_g) / V of the raw fold
+    predictions n_f, for k = 2 sum_b (y - n_A)(y - n_B) / V of the two halves, and
+    its reference mean is nbins - p (the MC fluctuations cancel). With
+    bin-by-bin stat the profiled beta leaves the fraction s_b ~ 1/(1+rho_b) of a
+    residual, and the reference mean becomes sum_b s_b - p (each jackknife term
+    separately profiled)."""
     fn, arr = make_small_fold_toy(tmp_path, k)
     y = arr["data"]
-    a, b = k // 2, k - k // 2
-    Ti = [np.stack([arr["folds"][0][i], arr["folds"][1][i]], 1) for i in range(k)]
-    TA, TB = (k / a) * sum(Ti[:a]), (k / b) * sum(Ti[a:])
+    F = np.stack(arr["folds"], -1)  # [k, nb, 2]
 
     f = fit_toy(fn, tmp_path, *LINEAR_CHISQ, "--mcStatDebias", "kfold")
     x = f.x.numpy()
     q = 2 * float(f.reduced_nll().numpy())
-    np.testing.assert_allclose(q, np.sum((y - TA @ x) * (y - TB @ x) / y), rtol=1e-8)
+    r = y / k - F @ x  # [k, nb]
+    cross = np.sum(r, axis=0) ** 2 - np.sum(r**2, axis=0)  # sum over f != g
+    np.testing.assert_allclose(q, k / (k - 1) * np.sum(cross / y), rtol=1e-8)
     shrink, rho = (np.asarray(v) for v in f._mcstat_gof_bin_inputs())
     np.testing.assert_allclose(shrink, 1.0)
     g = f.mcstat_gof(q, trace_AinvH=2.0)
@@ -239,7 +241,7 @@ def test_rabbit_limit_uses_the_sandwich_and_adjusted_contours(tmp_path):
 
 def test_projection_test_refuses_an_ill_posed_projection(tmp_path):
     """With one bin scale per bin, the scales absorb any change of process
-    composition in the full prediction, which the half predictions still feel:
+    composition in the full prediction, which the replicas still feel:
     a direction the data cannot constrain but the de-biased objective is not
     flat along. The check must flag it (the saturated de-biased fit would
     follow template noise)."""

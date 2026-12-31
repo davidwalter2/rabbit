@@ -2,6 +2,8 @@ import importlib
 import pathlib
 import re
 
+import numpy as np
+
 base_dir = f"{pathlib.Path(__file__).parent}/../"
 
 
@@ -52,6 +54,18 @@ def match_regexp_params(regular_expressions, parameter_names):
                 seen.add(decoded)
                 matched.append(s)
     return matched
+
+
+def leave_one_out_weights(k):
+    """[k, k] weights (0 or 1) of k MC-stat folds in the leave-one-out samples of
+    the delete-one jackknife (docs/mcstat/RABBIT_MCSTAT_DESIGN.md §2b): sample r
+    holds all the folds but fold k - 1 - r. With this order the two samples of
+    k = 2 are the folds themselves.
+
+    The one definition of the samples, shared by the TensorWriter, which writes
+    the systematic variations of each sample, and the Fitter, which builds their
+    nominal templates."""
+    return 1.0 - np.eye(k)[::-1]
 
 
 def load_class_from_module(class_name, class_module_dict, base_dir):

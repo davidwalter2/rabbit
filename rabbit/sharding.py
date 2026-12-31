@@ -344,7 +344,7 @@ class MultiDeviceFitter(Fitter):
         self.n_devices = int(getattr(options, "nDevices", 1) or 1)
         self._options = options
         # The MC-stat de-biasing objective and the Gauss-Newton curvature build
-        # extra fold/half yields over all bins that the shard evaluators do not
+        # extra leave-one-out yields over all bins that the shard evaluators do not
         # carry; refuse up front rather than silently fitting the plain NLL.
         if getattr(options, "mcStatDebias", "none") != "none":
             self._unsharded("MC-stat de-biasing", "--mcStatDebias")
@@ -607,7 +607,7 @@ class MultiDeviceFitter(Fitter):
         self._unsharded("Gaussian global impacts", "--gaussianGlobalImpacts")
 
     # MC-stat de-biasing / Gauss-Newton curvature: refused in __init__ already
-    # (the fold and half yields are not sharded); these keep a direct call from
+    # (the leave-one-out yields are not sharded); these keep a direct call from
     # silently running the all-bins single-device graph.
     def fisher_curvature(self, *args, **kwargs):
         self._unsharded("The Gauss-Newton covariance", "--covMode fisher")

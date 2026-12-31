@@ -21,7 +21,7 @@ from rabbit.callbacks import (
     NoAcceptedStepError,
     merge_callbacks,
 )
-from rabbit.common import match_regexp_params
+from rabbit.common import leave_one_out_weights, match_regexp_params
 from rabbit.constraints import postfit as constraints_postfit
 from rabbit.constraints import scipy_adapter
 from rabbit.constraints import warm_start as tc_warm
@@ -452,7 +452,7 @@ class Fitter:
         # mcStatDebias to decide whether the M penalty term is kept).
         # self.mcstat_M (the continuous-M matrix) is built in init_fit_parms.
         self._check_mcstat_moment_variance()
-        # Cross-fit (two-half / k-fold) fold templates, see _init_mcstat_folds.
+        # Leave-one-out templates of the MC-stat folds, see _init_mcstat_folds.
         self._init_mcstat_folds()
         self.mcstat_debias_active = (
             self.mcStatDebias == "continuousM" and self.mcstat_M is not None
@@ -471,14 +471,14 @@ class Fitter:
                 zeros, trainable=False, name="mcstat_bb_vref"
             )
             self._update_mcstat_bb_vref()
-        # betas of the separately profiled half terms (_profiled_half_terms),
-        # held fixed when not profiling
-        self.mcstat_half_beta = None
+        # betas of the separately profiled leave-one-out terms
+        # (_profiled_replica_terms), held fixed when not profiling
+        self.mcstat_replica_beta = None
         if self._fold_debias_active() and self.bbstat.enabled:
-            self.mcstat_half_beta = tf.Variable(
-                tf.stack([self.bbstat.beta0, self.bbstat.beta0]),
+            self.mcstat_replica_beta = tf.Variable(
+                tf.stack([self.bbstat.beta0] * self.n_folds),
                 trainable=False,
-                name="mcstat_half_beta",
+                name="mcstat_replica_beta",
             )
 
         if self.mcStatDebias == "kfold" and self.mcStatDebiasCov == "dataPropagated":
@@ -488,23 +488,19 @@ class Fitter:
             raise NotImplementedError(
                 "--mcStatDebiasCov dataPropagated is only available for "
                 "--mcStatDebias continuousM: it propagates the variance of the full "
-                "templates, not of the fold templates a two-half / k-fold fit "
-                "depends on."
+                "templates, not of the fold templates a k-fold fit depends on."
             )
         if self.mcStatDebias == "kfold" and self.n_folds is None:
             logger.warning(
                 f"--mcStatDebias {self.mcStatDebias} requested but no fold "
-                "templates (hnorm_folds) found in the input; two-half de-biasing "
-                "is inactive. Add processes with a fold_axis in the TensorWriter."
+                "templates (hnorm_folds) found in the input; the de-biasing is "
+                "inactive. Add processes with a fold_axis in the TensorWriter."
             )
-        if self.n_folds is not None and self.n_folds >= 3 and self.covMode != "fisher":
+        if self._fold_debias_active():
             logger.info(
-                f"k-fold de-biasing with k={self.n_folds} folds: the k-fold "
-                "AVERAGING (complete U-statistic, lower curvature-estimate "
-                "variance) is realized only in --covMode fisher. In observed mode "
-                "the curvature is the Hessian of the single A/B-split objective "
-                "(no averaging); pass --covMode fisher to average over all fold "
-                "pairs."
+                f"k-fold de-biasing: delete-one jackknife with k = {self.n_folds} "
+                f"folds, {self.n_folds} likelihoods with "
+                f"{self.n_folds - 1}/{self.n_folds} of the simulated events each"
             )
         for msg in self.mcstat_coverage_warnings():
             logger.warning(msg)
@@ -523,7 +519,7 @@ class Fitter:
                 # systematics), the data Fisher grows as the -M theta gradient
                 # shifts the minimum and cancels the -M curvature subtraction
                 # (docs/mcstat/RESULTS.md §9a) -> no de-bias of the point or
-                # covariance for those parameters. Two-half de-biasing has no such
+                # covariance for those parameters. The k-fold method has no such
                 # restriction.
                 logger.warning(
                     "--mcStatDebias continuousM: the supplied M acts on parameters "
@@ -1296,7 +1292,7 @@ class Fitter:
         if self.chisqFit:
             self.varnobs.assign(varnobs)
 
-        self._check_mcstat_empty_halves(values)
+        self._check_mcstat_empty_replicas(values)
         self.nobs.assign(values)
         self.lognobs.assign(lognobs)
         if self.chisqFit and getattr(self, "mcstat_bb_vref", None) is not None:
@@ -1818,7 +1814,7 @@ class Fitter:
         return M
 
     def _compute_nll_meat(self):
-        """Plain full-sample NLL (no jackknife de-bias), used as the two-half
+        """Plain full-sample NLL (no jackknife de-bias), used as the k-fold
         sandwich meat H = grad^2 L_full. Mirrors _compute_nll -- every term of the
         objective, regularization and the bin-by-bin stat compensator included
         -- but always uses the full templates and the ordinary per-bin ln."""
@@ -2080,8 +2076,8 @@ class Fitter:
 
         The observed curvature at Asimov is not the expected one either: the
         bin-by-bin stat compensator stands in for the expected squared residual
-        while the residuals vanish (and the fold half terms keep residuals
-        -Delta_h). The Gauss-Newton forms are the expectations of the observed
+        while the residuals vanish (and the leave-one-out terms keep residuals
+        -Delta_f). The Gauss-Newton forms are the expectations of the observed
         bread and meat and do not depend on the data, so the covariance of an
         Asimov dataset uses --covMode fisher (self.covMode), restored when
         unset. (docs/mcstat/RABBIT_MCSTAT_DESIGN.md §5a)
@@ -2103,14 +2099,14 @@ class Fitter:
             "at the generating point and the covariance uses --covMode fisher."
         )
 
-    def _check_mcstat_empty_halves(self, values):
+    def _check_mcstat_empty_replicas(self, values):
         """Refuse data a Poisson fold de-biasing cannot fit: a bin with
-        observed events where one fold half has no template for any process
-        (all of the bin's MC events fell into the other half). That half's
+        observed events where a leave-one-out sample has no template for any
+        process (all of the bin's MC events are in the fold left out). Its
         prediction is zero at any parameter values, so its Poisson term, and the
         de-biased objective, is infinite. The folds depend only on the
         simulation, so this is not handled by changing them."""
-        mask = getattr(self, "_mcstat_empty_half_bins", None)
+        mask = getattr(self, "_mcstat_empty_replica_bins", None)
         if (
             mask is None
             or self.chisqFit
@@ -2123,34 +2119,33 @@ class Fitter:
             idx = np.flatnonzero(bad)
             raise RuntimeError(
                 f"--mcStatDebias {self.mcStatDebias}: {idx.size} bins with observed "
-                "events have no MC-stat template in one fold half for any process "
-                f"(first bins: {idx[:10].tolist()}), so that half predicts zero "
-                "events at any parameter values and its Poisson likelihood is "
-                "infinite. Use more MC statistics or fewer folds for these bins, "
-                "or a coarser binning."
+                "events have all their MC events in one fold, for every process "
+                f"(first bins: {idx[:10].tolist()}), so that the sample without "
+                "that fold predicts zero events at any parameter values and its "
+                "Poisson likelihood is infinite. Use more MC statistics or a "
+                "coarser binning for these bins."
             )
 
     def _init_mcstat_folds(self):
-        """Prepare the cross-fit (two-half / k-fold) fold templates.
+        """Prepare the leave-one-out templates of the k MC-stat folds.
 
         indata.norm_folds holds the k per-fold nominal templates: dense
         [k, nbinsfull, nproc], or in sparse mode [k, nnz] values on the sparsity
-        pattern of indata.norm. Any k >= 2 is supported. The objective splits the
-        folds into the halves G_A = {0..a-1}, G_B = {a..k-1}, a = k//2, b = k-a,
-        each rescaled to the full-sample normalization, and combines them with
-        the jackknife weights of _jackknife_terms; the curvature in
-        --covMode fisher uses the raw folds (complete U-statistic,
-        _fisher_data_terms).
+        pattern of indata.norm. Any k >= 2 is supported. The objective is the
+        delete-one jackknife: next to the full sample it has one likelihood per
+        replica r, the templates of the sample without one fold (fold k - 1 - r,
+        common.leave_one_out_weights) rescaled by k/(k-1) to the full-sample
+        normalization, combined with the weights of _jackknife_terms. For k = 2
+        the replicas are the two halves.
         """
         self.n_folds = None
-        self.n_half_folds = None
-        self.norm_halves = None
+        self.norm_replicas = None
         # fold templates replacing the stored ones while the split meat
-        # differentiates the objective with respect to them (_fold_norm)
+        # differentiates the objective with respect to them (_replica_norm)
         self._mcstat_fold_override = None
         self.jackknife_weights = None
-        # split-logk (systematics written with a fold_axis): per-fold logk,
-        # dense [k, nbinsfull, nproc, (2,) nsyst] or, in sparse mode, a per-fold
+        # split-logk (systematics written with a fold_axis): the logk of each
+        # replica, dense [k, nbinsfull, nproc, (2,) nsyst] or, in sparse mode, its
         # delta against the shared logk over the folded systematics only,
         # [k, nnz, nfolded] (log_normal only).
         self.logk_folds = getattr(self.indata, "logk_folds", None)
@@ -2182,36 +2177,27 @@ class Fitter:
         if split and self.mcStatDebias == "kfold" and self.mcstat_fold_max_dev > 0.0:
             self._share_noisy_fold_templates()
         k = int(norm_folds.shape[0])
-        a = k // 2
-        b = k - a
         self.n_folds = k
-        self.n_half_folds = (a, b)
-        dtype = self.indata.dtype
-        self.norm_halves = tf.stack(
-            [
-                tf.constant(k / a, dtype) * tf.reduce_sum(norm_folds[:a], axis=0),
-                tf.constant(k / b, dtype) * tf.reduce_sum(norm_folds[a:], axis=0),
-            ]
-        )
-        # bins where a half's nominal template is zero for every process: with
+        self.norm_replicas = self._leave_one_out_templates(norm_folds)
+        # bins where a replica's nominal template is zero for every process: with
         # multiplicative systematics its prediction is zero at any parameter
         # values, which a Poisson fit cannot accommodate if the bin has data
         # (checked in set_nobs). Additive systematics could fill it: no check.
-        self._mcstat_empty_half_bins = None
+        self._mcstat_empty_replica_bins = None
         if self.indata.systematic_type == "log_normal":
             nb = self.indata.nbins
             if self.indata.sparse:
                 rows = self.indata.norm.indices[:, 0]
                 tot = tf.transpose(
                     tf.math.unsorted_segment_sum(
-                        tf.transpose(self.norm_halves),
+                        tf.transpose(self.norm_replicas),
                         rows,
                         num_segments=self.indata.nbinsfull,
                     )
                 )
             else:
-                tot = tf.reduce_sum(self.norm_halves, axis=-1)
-            self._mcstat_empty_half_bins = np.asarray(
+                tot = tf.reduce_sum(self.norm_replicas, axis=-1)
+            self._mcstat_empty_replica_bins = np.asarray(
                 tf.reduce_any(tot[:, :nb] == 0.0, axis=0)
             )
         if (
@@ -2219,18 +2205,20 @@ class Fitter:
             and self.mcStatDebias == "kfold"
             and self.indata.systematic_type == "log_normal"
         ):
-            # the bounded jackknife expectation term is at least
-            # (k/2a) [k/b - e^dmax] N e^E with dmax = kappa/2 (taper) or kappa
-            # (tanh), see _bound_fold_deviation
-            kappa_max = float(np.log(k / b)) * (
-                2.0 if self.mcstat_fold_bound_form == "taper" else 1.0
+            # the largest size of the bounded deviations for which the jackknife
+            # expectation term is bounded below for any fold templates; that size
+            # is at most kappa/2 (taper) or kappa (tanh), see _bound_fold_deviation
+            kappa_max = float(np.log(k / (k - 1.0))) * (
+                1.0 if k == 2 else (k - 1.0) / np.sqrt(k)
             )
+            if self.mcstat_fold_bound_form == "taper":
+                kappa_max *= 2.0
             if self.mcstat_fold_bound <= 0.0:
                 logger.warning(
                     "k-fold de-biasing with split logk and --mcStatFoldBound 0: the "
-                    "objective is unbounded below wherever a fold's variation "
-                    "outgrows the full-sample one (e.g. --mcStatFoldBound 0.5 bounds "
-                    "its expectation term)"
+                    "objective is unbounded below wherever the variation of a "
+                    "leave-one-out sample outgrows the full-sample one (e.g. "
+                    "--mcStatFoldBound 0.5 bounds its expectation term)"
                 )
             elif self.mcstat_fold_bound >= kappa_max:
                 logger.warning(
@@ -2241,26 +2229,35 @@ class Fitter:
                 )
             else:
                 logger.info(
-                    "k-fold de-biasing with split logk: fold exponent deviations "
-                    f"bounded ({self.mcstat_fold_bound_form}, kappa = "
+                    "k-fold de-biasing with split logk: exponent deviations of the "
+                    "leave-one-out samples bounded "
+                    f"({self.mcstat_fold_bound_form}, kappa = "
                     f"{self.mcstat_fold_bound}, --mcStatFoldBound)"
                 )
-        # L_cf = w_full L_full - w_A L_A - w_B L_B. With raw half sums S_A, S_B
-        # (J_full = S_A + S_B, J_A = k/a S_A, J_B = k/b S_B) these are the unique
-        # weights whose Gauss-Newton Hessian is the pure cross term
-        # sym(J_A^T D J_B) -- the self terms S_A^T D S_A, S_B^T D S_B cancel --
-        # and whose score is the half average 1/2 (J_A + J_B)^T D (y - n). For
-        # even k (a = b) they reduce to the familiar (2, 1/2, 1/2).
-        self.jackknife_weights = (k * k / (2.0 * a * b), a / (2.0 * b), b / (2.0 * a))
+        # L_cf = w_full L_full - w_loo sum_r L_r, the delete-one jackknife
+        # (Quenouille): with full = sum_f J_f and J_r = k/(k-1) sum_{f != f_r} J_f
+        # its Gauss-Newton Hessian is k/(k-1) sum_{f != g} J_f^T D J_g -- the self
+        # terms J_f^T D J_f, which carry the noise floor, cancel -- the average
+        # over all fold pairs (complete U-statistic), and the weights add up to
+        # one. For k = 2 they are the two-half jackknife's 2, 1/2, 1/2.
+        self.jackknife_weights = (float(k), (k - 1.0) / k)
+
+    def _leave_one_out_templates(self, folds):
+        """The templates [k, ...] of the k replicas from the raw fold templates
+        [k, ...]: the sums over all the folds but one, rescaled by k/(k-1) to the
+        full-sample normalization."""
+        k = int(folds.shape[0])
+        weights = leave_one_out_weights(k) * k / (k - 1.0)
+        return tf.tensordot(tf.constant(weights, folds.dtype), folds, axes=1)
 
     def _shared_fold_logk(self, k):
-        """The dense per-fold logk of a variation shared across the k folds, as
-        the writer stores it in logk_folds: the full logk for the multiplicative
-        log_normal form, 1/k of it for the additive normal form, which is split
-        evenly so that the folds sum to the full variation (the dense split-logk
-        fold yields take logk_folds at fold scale)."""
+        """The dense logk of a variation shared across the k folds in each
+        replica, as the writer stores it in logk_folds: the full logk for the
+        multiplicative log_normal form, (k-1)/k of it for the additive normal
+        form, the share of the events a replica holds (the replica yields rescale
+        the additive logk_folds like the fold templates)."""
         if self.indata.systematic_type == "normal":
-            return self.indata.logk / k
+            return self.indata.logk * ((k - 1.0) / k)
         return self.indata.logk
 
     def _opt_out_low_kstat_fold_templates(self):
@@ -2270,7 +2267,7 @@ class Fitter:
         logk of a variation shared across folds (_shared_fold_logk) and no split
         variance, since its folds are now identical by construction. Such a
         template then enters as one of a process added without folds
-        (MC-stat-exempt): its halves equal the full template, it gets no bias
+        (MC-stat-exempt): its replicas equal the full template, it gets no bias
         correction and adds nothing to the split meat.
 
         Only templates with a fold structure (a non-zero per-fold MC-stat
@@ -2356,44 +2353,52 @@ class Fitter:
 
     def _share_noisy_fold_templates(self):
         """The shared logk (that of a variation shared across folds,
-        _shared_fold_logk) in every fold for the (bin, process) templates whose
-        fold deviation norm exceeds --mcStatFoldMaxDeviation.
+        _shared_fold_logk) in every replica for the (bin, process) templates
+        whose fold deviation norm exceeds --mcStatFoldMaxDeviation.
 
-        The norm is the largest over the folds of |c_f|_2 over the systematics,
-        with c_f,s = logk_f,s - logk_s for a symmetric systematic and
-        |delta logkavg| + |delta logkhalfdiff| for an asymmetric one (they enter
-        the exponent with theta and theta alpha(theta), |alpha| <= 1). Along any
-        combination of nuisances a fold's exponent deviates from the full-sample
-        one by at most that norm times |theta|, which is reached along the most
-        unfavourable one (for an asymmetric systematic at |theta| >= 1). For the
-        additive normal form the deviation of a fold's variation from the shared
-        one (1/k of the full) is taken relative to the fold-scale nominal |n|/k,
-        i.e. (k logk_f - logk) / |n|: the fractional change of a rescaled fold
-        per unit theta, the exponent deviation of log_normal to first order.
+        The norm is sqrt(k-1) times the largest over the replicas of |c_r|_2 over
+        the systematics, with c_r,s = logk_r,s - logk_s for a symmetric
+        systematic and |delta logkavg| + |delta logkhalfdiff| for an asymmetric
+        one (they enter the exponent with theta and theta alpha(theta),
+        |alpha| <= 1). A replica lacks one of k folds, so its deviation has
+        1/(k-1) of the template's MC-stat variance: with the factor each replica
+        measures the MC-stat uncertainty of the full template's variation, for
+        any k, and the threshold does not depend on the number of folds (k = 2:
+        the plain deviation of a half). Along any combination of nuisances the
+        exponent deviates by at most |c_r| |theta|, which is reached along the
+        most unfavourable one (for an asymmetric systematic at |theta| >= 1). For
+        the additive normal form the deviation of a replica's variation from the
+        shared one ((k-1)/k of the full) is taken relative to its nominal
+        (k-1)/k |n|: the fractional change of a rescaled replica per unit theta,
+        the exponent deviation of log_normal to first order.
 
         The jackknife combination is a bias correction to second order in that
-        deviation, so above the threshold its noise-floor estimate (with k = 2 a
-        single fold difference per template, as large as the noise itself) is not
-        reliable: on templates of a few MC events with large weights the de-biased
-        curvature along such directions comes out flat or negative and the fit
-        drifts (docs/mcstat/RABBIT_MCSTAT_DESIGN.md §2a). Those templates are a
-        small part of the yield (W-mass fit: 6e-5 of the MC yield above 0.1, 2e-4
-        with the isolation/mT sidebands); everywhere else the folds keep their own
-        variations. The decision depends on the templates only. An empty fold
-        does not count for log_normal: it predicts zero whatever its logk.
+        deviation, so above the threshold its noise-floor estimate (from k - 1
+        independent fold differences per template; with k = 2 a single one, as
+        large as the noise itself) is not reliable: on templates of a few MC
+        events with large weights the de-biased curvature along such directions
+        comes out flat or negative and the fit drifts
+        (docs/mcstat/RABBIT_MCSTAT_DESIGN.md §2a). Those templates are a small
+        part of the yield (W-mass fit, k = 2: 6e-5 of the MC yield above 0.1,
+        2e-4 with the isolation/mT sidebands); everywhere else the replicas keep
+        their own variations. The decision depends on the templates only. An
+        empty replica does not count for log_normal: it predicts zero whatever
+        its logk.
         """
         tau = self.mcstat_fold_max_dev
         if self.logk_folds_delta is not None:
             # sparse (log_normal, symmetric folded systematics only): the
-            # per-fold delta against the full logk, [k, nnz, nfolded]
+            # replicas' delta against the full logk, [k, nnz, nfolded]
             delta = self.logk_folds_delta
-            # an empty fold predicts 0 whatever its logk (0, as written)
-            dev_f = tf.where(
-                self.indata.norm_folds == 0.0,
+            k = int(delta.shape[0])
+            replicas = self._leave_one_out_templates(self.indata.norm_folds)
+            # an empty replica predicts 0 whatever its logk (0, as written)
+            dev_r = tf.where(
+                replicas == 0.0,
                 tf.zeros([], delta.dtype),
                 tf.norm(delta, axis=-1),
             )
-            dev = tf.reduce_max(dev_f, axis=0)  # [nnz]
+            dev = np.sqrt(k - 1.0) * tf.reduce_max(dev_r, axis=0)  # [nnz]
             flag = dev > tau
             self.logk_folds_delta = tf.where(
                 flag[None, :, None], tf.zeros_like(delta), delta
@@ -2416,6 +2421,7 @@ class Fitter:
             asym = len(lf.shape) == 5
             normal = self.indata.systematic_type == "normal"
             norm = self.indata.norm
+            replicas = self._leave_one_out_templates(self.indata.norm_folds)
             per_bin = k * int(np.prod(lf.shape[2:]))
             chunk = max(1, int(6e7 // per_bin))  # ~0.5 GB temporaries
             devs = []
@@ -2423,21 +2429,22 @@ class Fitter:
                 d = lf[:, b0 : b0 + chunk] - logk[None, b0 : b0 + chunk]
                 if asym:
                     d = tf.reduce_sum(tf.abs(d), axis=3)
-                dev_f = tf.sqrt(tf.reduce_sum(tf.square(d), axis=-1))
+                dev_r = tf.sqrt(tf.reduce_sum(tf.square(d), axis=-1))
                 if normal:
-                    dev_f = tf.math.divide_no_nan(
-                        dev_f, tf.abs(norm[None, b0 : b0 + chunk]) / k
+                    dev_r = tf.math.divide_no_nan(
+                        dev_r, tf.abs(norm[None, b0 : b0 + chunk]) * ((k - 1.0) / k)
                     )
                 else:
-                    # an empty fold predicts 0 whatever its logk (0, as written);
-                    # an additive variation of one is part of the full one
-                    dev_f = tf.where(
-                        self.indata.norm_folds[:, b0 : b0 + chunk] == 0.0,
-                        tf.zeros([], dev_f.dtype),
-                        dev_f,
+                    # an empty replica predicts 0 whatever its logk (0, as
+                    # written); an additive variation of one is part of the full
+                    # one
+                    dev_r = tf.where(
+                        replicas[:, b0 : b0 + chunk] == 0.0,
+                        tf.zeros([], dev_r.dtype),
+                        dev_r,
                     )
-                devs.append(tf.reduce_max(dev_f, axis=0))
-            dev = tf.concat(devs, axis=0)  # [nbinsfull, nproc]
+                devs.append(tf.reduce_max(dev_r, axis=0))
+            dev = np.sqrt(k - 1.0) * tf.concat(devs, axis=0)  # [nbinsfull, nproc]
             flag = dev > tau
             shape = [1, nbf, nproc] + [1] * (len(lf.shape) - 3)
             self.logk_folds = tf.where(tf.reshape(flag, shape), logk[None], lf)
@@ -2496,112 +2503,98 @@ class Fitter:
         mthetaalpha = tf.stack([theta, thetaalpha], axis=0)  # [2, nsyst(, B)]
         return tf.reshape(mthetaalpha, [2 * self.indata.nsyst, ncol])
 
-    def _fold_norm(self, halves):
-        """The raw fold templates ([k, ...], halves=False) or the two rescaled
-        halves (halves=True) the fold predictions are built from: the stored
-        ones, or the tensor set in _mcstat_fold_override while the split meat
-        differentiates the objective with respect to them."""
-        F = self._mcstat_fold_override
-        if F is None:
-            return self.norm_halves if halves else self.indata.norm_folds
-        if not halves:
-            return F
-        k = self.n_folds
-        a, b = self.n_half_folds
-        return tf.stack(
-            [
-                (k / a) * tf.reduce_sum(F[:a], axis=0),
-                (k / b) * tf.reduce_sum(F[a:], axis=0),
-            ]
-        )
+    def _replica_norm(self):
+        """The nominal templates [k, ...] of the replicas: the stored ones, or
+        those of the raw fold templates set in _mcstat_fold_override while the
+        split meat differentiates the objective with respect to them."""
+        if self._mcstat_fold_override is None:
+            return self.norm_replicas
+        return self._leave_one_out_templates(self._mcstat_fold_override)
 
     def _bound_fold_deviation(self, x):
-        """The bounded deviation d(x) of a fold's exponent from the full-sample
-        one with split logk, per (fold, bin, process); x itself without
-        --mcStatFoldBound.
+        """The bounded deviations d(x) of the replicas' exponents from the
+        full-sample one with split logk, [k, ...] per (replica, bin, process); x
+        itself without --mcStatFoldBound.
 
-        The jackknife objective is a bias correction to second order in the fold
-        deviations: for two equal halves deviating by +-x its expectation term is
-        N e^E [2 - cosh x] = N e^E [1 - x^2/2 - x^4/24 - ...], the x^2 term being
+        The jackknife objective is a bias correction to second order in these
+        deviations. For equal nominal templates N its expectation term is
+        N e^E [k - (k-1)/k sum_r e^x_r] = N e^E [1 - s^2/2 - ...], with
+        s^2 = (k-1)/k sum_r x_r^2 the jackknife estimate of the variance of the
+        exponent (the deviations add up to zero to first order): the s^2 term is
         the noise-floor subtraction. The higher orders, the exponential
-        extrapolation of one fold's fluctuation, make it negative at |x| = acosh 2
-        and unbounded beyond, which a template of a few MC events with large
-        weights in one fold reaches at |theta| ~ 1.
+        extrapolation of the folds' fluctuations, make it negative at s ~ 1 (two
+        halves deviating by +-x: 2 - cosh x, at |x| = acosh 2) and unbounded
+        beyond, which a template of a few MC events with large weights in one
+        fold reaches at |theta| ~ 1.
 
-        taper (default): d = x / (1 + x^2 / kappa^2). Slope 1 and no curvature at
-        x = 0, so value, gradient and curvature at the nominal point are
-        unchanged and the change at small x is O(x^3 / kappa^2); |d| <= kappa/2,
-        at |x| = kappa, and d -> 0 for |x| >> kappa: far out each fold follows the
-        full-sample variation, as with the shared logk (the nominal folds still
-        differ, so the objective is that of a shared systematic, not the
-        ordinary likelihood). tanh: d = kappa tanh(x / kappa), the same at small
-        x, but it keeps |d| = kappa for all |x| >> kappa; a template held there
-        enters the objective as nu (2 - cosh kappa) - n log nu, which favours
-        nu = n / (2 - cosh kappa), so the fit gains by pushing templates into the
-        bound (kept for comparison).
+        taper (default): d_r = x_r / (1 + s^2 / kappa^2). Slope 1 and no curvature
+        at x = 0, so value, gradient and curvature at the nominal point are
+        unchanged and the change at small x is O(x^3 / kappa^2); the size of the
+        d_r is at most kappa/2, at s = kappa, and d -> 0 for s >> kappa: far out
+        each replica follows the full-sample variation, as with the shared logk
+        (the nominal folds still differ, so the objective is that of a shared
+        systematic, not the ordinary likelihood). tanh: d_r = x_r kappa / s
+        tanh(s / kappa), the same at small x, but it keeps a size kappa for all
+        s >> kappa; a template held there enters the objective (k = 2) as
+        nu (2 - cosh kappa) - n log nu, which favours nu = n / (2 - cosh kappa),
+        so the fit gains by pushing templates into the bound (kept for
+        comparison).
 
-        For any k the Poisson expectation term of non-negative templates is at
-        least (k/2a) [k/b - e^dmax] N e^E (a = k//2, b = k - a, dmax the largest
-        |d|): bounded below for dmax < log(k/b) (log 2 for even k). The log terms
-        are not bounded: + a/(2b) n log n_A + b/(2a) n log n_B goes to -inf where
-        a half's prediction vanishes and the full one does not, e.g. when a free
-        normalisation sends a process alone in one half to zero. That holds for
-        the nominal folds alone too, with or without split logk.
+        All the replicas of a template are scaled by the same factor, so that
+        their deviations still add up to zero: with weights k and (k-1)/k a
+        factor of their own for each would leave a first-order remainder larger
+        than the correction itself. The two halves of k = 2 deviate by opposite
+        amounts to first order, and each has its own s = |x|.
+
+        For any fold templates that are not negative the Poisson expectation term
+        is at least [k - (k-1) e^(dmax sqrt(k) / (k-1))] N e^E, dmax the largest
+        size of the d_r (reached with all the events in one fold), for k = 2
+        [2 - e^dmax] N e^E: bounded below for dmax < (k-1)/sqrt(k) log(k/(k-1)),
+        i.e. kappa < 1.39, 0.86, 0.66, 0.48 for k = 2, 4, 8, 16 with the taper.
+        The log terms are not bounded: + (k-1)/k n log n_r goes to -inf where a
+        replica's prediction vanishes and the full one does not, e.g. when a free
+        normalisation sends to zero the one process whose events are not all in
+        the fold left out. That holds for the nominal folds alone too, with or
+        without split logk.
         (docs/mcstat/RABBIT_MCSTAT_DESIGN.md §2a)
         """
         kappa = self.mcstat_fold_bound
         if kappa <= 0.0:
             return x
+        k = self.n_folds
+        if k == 2:
+            if self.mcstat_fold_bound_form == "tanh":
+                return kappa * tf.math.tanh(x / kappa)
+            return x / (1.0 + tf.square(x / kappa))
+        s2 = ((k - 1.0) / k) * tf.reduce_sum(
+            tf.square(x / kappa), axis=0, keepdims=True
+        )
         if self.mcstat_fold_bound_form == "tanh":
-            return kappa * tf.math.tanh(x / kappa)
-        return x / (1.0 + tf.square(x / kappa))
+            s = tf.sqrt(tf.maximum(s2, 1e-12))  # tanh(s) / s = 1 below, no 0 / 0
+            return x * (tf.math.tanh(s) / s)
+        return x / (1.0 + s2)
 
-    def _compute_fold_yields(self, halves=False, full=False, return_norm=False):
-        """Predicted yields of the MC-stat folds, without bin-by-bin stat.
-
-        halves=False: the k RAW per-fold predictions n_i, [k, nbins], used by
-        the U-statistic curvature. halves=True: the two rescaled half
-        predictions [2, nbins] of the jackknife objective, n_A = k/a sum_{i<a} n_i
-        and n_B = k/b sum_{i>=a} n_i.
+    def _compute_replica_yields(self, full=False, return_norm=False):
+        """Predicted yields [k, nbins] of the k leave-one-out replicas of the
+        MC-stat folds (_init_mcstat_folds) at the full-sample normalization,
+        without bin-by-bin stat: the predictions the writer's templates would
+        give had only (k-1)/k of the events been simulated.
 
         Systematics shared across folds apply the full-sample variation to every
-        fold: the multiplicative (log_normal) factor unchanged, the additive
-        (normal) variation split evenly -- 1/k per raw fold, so the folds sum to
-        the full prediction, and the full variation for a rescaled half. Folded
-        systematics (split logk) use each fold's own variation; with log_normal
-        systematics the deviation of a fold's exponent from the full-sample one
-        is bounded (_bound_fold_deviation).
+        replica. Folded systematics (split logk) use each replica's own; with
+        log_normal systematics the deviation of its exponent from the
+        full-sample one is bounded (_bound_fold_deviation).
 
-        All folds are evaluated in one batched contraction, so the graph does not
-        grow with k.
+        All replicas are evaluated in one batched contraction, so the graph does
+        not grow with k.
 
-        return_norm: also return the per-process predictions [m, nbins, nproc]
+        return_norm: also return the per-process predictions [k, nbins, nproc]
         (dense), which bin-by-bin stat needs in full mode, with zero-variance
         processes, or with --binByBinStatDynamic.
         """
         k = self.n_folds
         split = self.logk_folds is not None or self.logk_folds_delta is not None
-        if halves and split:
-            # the halves of a split-logk systematic are sums of fold predictions
-            out = self._compute_fold_yields(
-                halves=False, full=full, return_norm=return_norm
-            )
-            a, b = self.n_half_folds
-
-            def halve(n):
-                return tf.stack(
-                    [
-                        (k / a) * tf.reduce_sum(n[:a], axis=0),
-                        (k / b) * tf.reduce_sum(n[a:], axis=0),
-                    ]
-                )
-
-            if return_norm:
-                return halve(out[0]), halve(out[1])
-            return halve(out)
-        norm = self._fold_norm(halves)
-        # scale of a SHARED additive variation in each template of `norm`
-        add_scale = 1.0 if halves else 1.0 / k
+        norm = self._replica_norm()
 
         poi = self.get_poi()
         model_nui = self.get_model_nui()
@@ -2611,7 +2604,7 @@ class Fitter:
         log_normal = self.indata.systematic_type == "log_normal"
 
         if self.indata.sparse:
-            # fold templates are values on the sparsity pattern of indata.norm
+            # the templates are values on the sparsity pattern of indata.norm
             idx = self.indata.norm.indices
             nbinsfull = self.indata.nbinsfull
             rnorm = self.param_model.compute(all_params, True)
@@ -2629,7 +2622,7 @@ class Fitter:
             else:
                 if self.rnorm_init_at_norm is not None:
                     logsnorm = logsnorm * self.rnorm_init_at_norm
-                vals = norm * rnorm + add_scale * logsnorm
+                vals = norm * rnorm + logsnorm
             nexp = tf.transpose(
                 tf.math.unsorted_segment_sum(
                     tf.transpose(vals), idx[:, 0], num_segments=nbinsfull
@@ -2654,13 +2647,15 @@ class Fitter:
             nbins = self.indata.nbins
         nproc = self.indata.nproc
         norm = norm[:, :nbins]
-        if split and not halves:
-            # per-fold logk: each fold's own variation, already at fold scale
+        # an additive split logk is that of the replica's (k-1)/k of the events
+        # and is rescaled like its nominal; a shared one is the full variation
+        add_scale = 1.0
+        if split:
             logk = self.logk_folds[:, :nbins]
             mlogk = tf.reshape(logk, [k * nbins * nproc, -1])
             logsnorm = tf.reshape(tf.matmul(mlogk, mthetaalpha), [k, nbins, nproc])
             if log_normal and self.mcstat_fold_bound > 0.0:
-                # each fold's deviation from the full-sample exponent, bounded
+                # the deviations from the full-sample exponent, bounded
                 mlogk_full = tf.reshape(self.logk[:nbins], [nbins * nproc, -1])
                 logsnorm_full = tf.reshape(
                     tf.matmul(mlogk_full, mthetaalpha), [1, nbins, nproc]
@@ -2668,7 +2663,7 @@ class Fitter:
                 logsnorm = logsnorm_full + self._bound_fold_deviation(
                     logsnorm - logsnorm_full
                 )
-            add_scale = 1.0
+            add_scale = k / (k - 1.0)
         else:
             mlogk = tf.reshape(self.logk[:nbins], [nbins * nproc, -1])
             logsnorm = tf.reshape(tf.matmul(mlogk, mthetaalpha), [1, nbins, nproc])
@@ -2682,57 +2677,58 @@ class Fitter:
             return tf.reduce_sum(normcentral, axis=-1), normcentral
         return tf.reduce_sum(normcentral, axis=-1)
 
-    def _profiled_half_terms(self, profile=True):
-        """[(n_h, beta_h)] for the two rescaled halves, each with its own
-        bin-by-bin stat beta, profiled on that half's prediction with the
-        full-sample kstat (beta_h None without bin-by-bin stat).
+    def _profiled_replica_terms(self, profile=True):
+        """[(n_r, beta_r)] for the k leave-one-out replicas, each with its own
+        bin-by-bin stat beta, profiled on that replica's prediction with the
+        full-sample kstat (beta_r None without bin-by-bin stat).
 
         The jackknife then combines the profiled likelihoods themselves, the
         smooth function of the templates whose O(1/N_MC) bias it removes. Giving
-        the halves the full-sample beta instead weights their MC deviations by
+        the replicas the full-sample beta instead weights their MC deviations by
         the data variance D rather than the profiled V = D + sigma_MC^2, which
         over-subtracts the noise floor by a factor 1 + rho
         (docs/mcstat/RESULTS.md §9u). The full-sample kstat is kept because it
-        is part of the function being jackknifed: per-half kstat would remove
+        is part of the function being jackknifed: per-replica kstat would remove
         the bin-by-bin stat variance itself as a 1/N_MC "bias".
 
-        With profile=False the halves keep the betas stored by _profile_beta.
+        With profile=False the replicas keep the betas stored by _profile_beta.
         Their betas are not the fit's bin-by-bin stat nuisances, so they carry
         no ubeta.
         """
         nb = self.indata.nbins
         if not self.bbstat.enabled:
-            n_h = self._compute_fold_yields(halves=True)
-            return [(n_h[0], None), (n_h[1], None)]
+            n_r = self._compute_replica_yields()
+            return [(n_r[r], None) for r in range(self.n_folds)]
         if self.bbstat.needs_per_proc_norm():
-            n_h, norm_h = self._compute_fold_yields(halves=True, return_norm=True)
+            n_r, norm_r = self._compute_replica_yields(return_norm=True)
         else:
-            n_h, norm_h = self._compute_fold_yields(halves=True), None
+            n_r, norm_r = self._compute_replica_yields(), None
         out = []
-        for h in range(2):
-            nexp_h, _, beta_h = self.bbstat.profile_and_apply(
-                n_h[h],
-                None if norm_h is None else norm_h[h],
+        for r in range(self.n_folds):
+            nexp_r, _, beta_r = self.bbstat.profile_and_apply(
+                n_r[r],
+                None if norm_r is None else norm_r[r],
                 self.nobs,
                 self.varnobs,
                 self.lognobs,
                 profile=profile,
                 full=False,
-                fixed_beta=None if profile else self.mcstat_half_beta[h],
+                fixed_beta=None if profile else self.mcstat_replica_beta[r],
                 add_ubeta=False,
             )
-            out.append((nexp_h[:nb], beta_h))
+            out.append((nexp_r[:nb], beta_r))
         return out
 
     def _jackknife_terms(self, nexp, beta, profile=True):
-        """(prediction, weight, beta) terms of the cross-fit jackknife
-        objective L_cf = w_full L_full - w_A L_A - w_B L_B (weights:
-        _init_mcstat_folds), each term a profiled bin-by-bin stat likelihood:
-        `nexp`, `beta` are the full term's, the halves' from
-        _profiled_half_terms."""
-        w_full, w_A, w_B = self.jackknife_weights
-        (n_A, beta_A), (n_B, beta_B) = self._profiled_half_terms(profile)
-        return [(nexp, w_full, beta), (n_A, -w_A, beta_A), (n_B, -w_B, beta_B)]
+        """(prediction, weight, beta) terms of the delete-one jackknife objective
+        L_cf = k L_full - (k-1)/k sum_r L_r (_init_mcstat_folds), each term a
+        profiled bin-by-bin stat likelihood: `nexp`, `beta` are the full term's,
+        the replicas' from _profiled_replica_terms."""
+        w_full, w_loo = self.jackknife_weights
+        return [(nexp, w_full, beta)] + [
+            (n_r, -w_loo, beta_r)
+            for n_r, beta_r in self._profiled_replica_terms(profile)
+        ]
 
     def _profiled_data_nll(self, debiased):
         """The part of the objective (debiased) or of the meat whose observed
@@ -2766,23 +2762,22 @@ class Fitter:
         the de-biased data Fisher F_data used as the GN curvature. `n` is
         [nbins] or a stack [m, nbins] whose rows share `coeff`.
 
-        For a fold-based debias this is the COMPLETE k-fold U-statistic (k-fold
-        AVERAGING): using J_sumfold = sum_i J_i^raw (raw, unrescaled folds),
+        For the fold de-biasing it is the Gauss-Newton form of the jackknife
+        objective: with J_r the Jacobians of the k leave-one-out predictions and
+        J their mean,
 
-            F_ch = k/(k-1) [ J_sumfold^T D J_sumfold - sum_i J_i^raw^T D J_i^raw ]
-                 = k/(k-1) sum_{i!=j} J_i^raw^T D J_j^raw
+            F_ch = k J^T D J - (k-1)/k sum_r J_r^T D J_r
+                 = J^T D J - (k-1)/k sum_r (J_r - J)^T D (J_r - J),
 
-        i.e. the average over ALL fold pairs, in O(k) via the full-minus-self
-        identity, for any k >= 2. For k=2 it equals the single 2-half
-        cross-half Fisher exactly; for larger k it reduces the curvature-
-        estimate variance toward the continuous-M floor. The RAW folds
-        (~n_full/k) are used only here (the GN form is residual-independent),
-        never in the objective ln (which keeps the rescaled halves).
+        the curvature less the jackknife estimate of its noise floor. In terms of
+        the raw folds J_f it is the complete U-statistic
+        k/(k-1) sum_{f != g} J_f^T D J_g, the average over all fold pairs; its
+        variance from the split falls as 1/(k-1) towards the continuous-M floor.
 
         The predictions are the raw ones, without bin-by-bin stat: its profile
         enters through the weight of _gauss_newton_surrogate (the Gauss-Newton
         form of a profiled term is J^T J / (D + sigma_bb^2)), which keeps the
-        full-minus-self identity of the U-statistic exact."""
+        cancellation of the folds' self terms exact."""
         nbins = self.indata.nbins
         if not self._fold_debias_active():
             nexp_full = self._compute_yields_noBBB(
@@ -2790,18 +2785,17 @@ class Fitter:
             )[0][:nbins]
             return [(nexp_full, 1.0)]
 
-        # Per-fold raw predictions n_i (each with its own logk for split-logk).
-        # The "full" term is the SUM of the per-fold predictions,
-        # J_sumfold = sum_i J_i, so the full-minus-self identity holds EXACTLY
-        # for both shared logk (where sum_i n_i == nexp_full) and split logk
-        # (where it does not). Using n_sumfold for the meat too keeps bread/meat
-        # consistent (H - A = M) under split-logk.
-        per_fold = self._compute_fold_yields(halves=False)
-        n_sumfold = tf.reduce_sum(per_fold, axis=0)
+        # The "full" term is the MEAN of the replicas' predictions, so the second
+        # form above holds EXACTLY for both shared logk (where the mean is
+        # nexp_full) and split logk (where it is not, to second order in the
+        # deviations). Using it for the meat too keeps bread/meat consistent
+        # (H - A = M) under split-logk.
+        n_r = self._compute_replica_yields()
+        n_mean = tf.reduce_mean(n_r, axis=0)
         if debiased:
-            coeff = self.n_folds / (self.n_folds - 1.0)
-            return [(n_sumfold, coeff), (per_fold, -coeff)]
-        return [(n_sumfold, 1.0)]
+            w_full, w_loo = self.jackknife_weights
+            return [(n_mean, w_full), (n_r, -w_loo)]
+        return [(n_mean, 1.0)]
 
     def _gauss_newton_surrogate(self, fisher_terms):
         """Scalar whose Hessian at the current point is sum_i c_i J_i^T D J_i.
@@ -2814,10 +2808,9 @@ class Fitter:
         prediction (Poisson) and sigma_bb^2 the variance bin-by-bin stat
         assigns to the prediction (_bb_model_variance; 0 without it), and
         (C + diag(sigma_bb^2))^-1 for covFit. The Poisson weight is the SHARED
-        full / sum-of-folds prediction (fisher_terms[0]) for every term: a
-        per-term 1/n_i (~k/nexp_full for a raw fold) breaks the full-minus-self
-        identity of the U-statistic and leaves a -sum_i F_i self-term that
-        drives the bread indefinite.
+        full / mean-of-replicas prediction (fisher_terms[0]) for every term: a
+        weight 1/n_r of their own would leave part of the folds' self terms in
+        the U-statistic.
         """
         nref = tf.stop_gradient(fisher_terms[0][0])
         var_bb = self._bb_model_variance()
@@ -2870,8 +2863,8 @@ class Fitter:
         return hess_obj + tf.cast(shift, hess_obj.dtype)
 
     def fisher_curvature(self, hess_obj):
-        """Gauss-Newton curvature of the ACTIVE objective (jackknife if a
-        two-half debias is on; else the full term). Used as the sandwich bread
+        """Gauss-Newton curvature of the ACTIVE objective (jackknife if the
+        fold debias is on; else the full term). Used as the sandwich bread
         and as the standard-covariance curvature under --covMode fisher."""
         return self._fisher_core(hess_obj, True)
 
@@ -2881,7 +2874,7 @@ class Fitter:
         return self._fisher_core(hess_meat, False)
 
     def cov_twohalf_sandwich(self, A, covMode="observed"):
-        """Two-half / k-fold robust (sandwich) covariance Sigma = A^-1 H A^-1.
+        """Jackknife (k-fold) robust (sandwich) covariance Sigma = A^-1 H A^-1.
 
         Bread A = the de-biased (jackknife) curvature; meat H = the full-sample
         curvature. Both follow `covMode` (don't mix): 'observed' = autograd
@@ -2973,10 +2966,10 @@ class Fitter:
         observed curvature, add residual * d2n terms that are small but not zero
         there): the profiled Fisher of the ordinary likelihood,
         H~ = H_pp - H_pl H_ll^-1 H_lp, and the profiled cross-fit Fisher, A~. A common normalization is
-        flat for both (the halves scale with the full prediction). A projection
+        flat for both (the replicas scale with the full prediction). A projection
         that integrates out what separates the processes is not: the bin scales
         then absorb a change of process composition in the full prediction while
-        the half predictions, whose composition fluctuates, still change, and the
+        the replicas' predictions, whose composition fluctuates, still change, and the
         saturated de-biased fit would follow template noise (or run to the
         singularity of the Poisson jackknife). Returns (ok, worst ratio)."""
         psi = np.asarray(psi_indices)
@@ -3071,15 +3064,14 @@ class Fitter:
         g_0 + G z + z^T K z. Propagating X(z) C X(z)^T would double the
         quadratic part (for Gaussian z, E[(2Kz)^T C (2Kz)] = 4 tr(KCKC) =
         2 Var(z^T K z); for two folds the dependence is purely quadratic). The
-        mean split z = 0 (every fold the fold mean, so every half prediction the
-        full one, valid for any k) separates them: L = X(0) = G,
+        mean split z = 0 (every fold the fold mean, so every replica's
+        prediction the full one, valid for any k) separates them: L = X(0) = G,
         Q = X(z) - X(0) = 2Kz, and
 
             B_split = L C L^T + 1/2 Q C Q^T
 
         has the exact expectation Var(g | full sample) for any mix of the two.
-        (The reflected split z -> -z would do the same, but for odd k its half
-        predictions can be negative.) Per row: B_split p = X(0) (wl - wq / 2) +
+        Per row: B_split p = X(0) (wl - wq / 2) +
         X(z) (wq / 2), wl = C L^T p, wq = C Q^T p; four mixed second
         derivatives."""
         v = self.indata.sumw2_folds
@@ -3176,9 +3168,9 @@ class Fitter:
         otherwise): the score variance from how the events divide between the
         folds, given the full sample.
 
-        The cross-fit score depends on the realized split, through a product
-        of the halves' deviations in the templates and in their derivatives
-        (delta_h Delta_h). Its variance is not in the full-sample meat; it is
+        The cross-fit score depends on the realized split, through products
+        of the replicas' deviations in the templates and in their derivatives
+        (delta_r Delta_r). Its variance is not in the full-sample meat; it is
         second order in the template-noise floor, so it matters where that floor
         is comparable to the information (large rho along weakly constrained
         directions). It is propagated from the fold templates through the
@@ -3398,24 +3390,24 @@ class Fitter:
         zero at the saturated point). Only its reference distribution differs.
 
         Per bin, with e = y - n the full residual (variance V (1 + rho): data and
-        MC), Delta_A,B = n_A,B - n the halves' MC deviations (independent of e,
-        E[Delta_A Delta_B] = -sigma_MC^2, Var(Delta_A + Delta_B) =
-        sigma_MC^2 (a - b)^2 / (a b)), and s the shrink of _mcstat_gof_bin_inputs
-        (a profiled term's curvature in its residual is s / V: bin-by-bin stat
-        absorbs the fraction 1 - s of it), each jackknife term being separately
-        profiled, to leading order
+        MC), Delta_r = n_r - n the MC deviations of the k replicas (independent
+        of e; they add up to zero, and sum_r Delta_r^2 is sigma_MC^2 k / (k-1)^2
+        times a chi2 with k - 1 degrees of freedom), and s the shrink of
+        _mcstat_gof_bin_inputs (a profiled term's curvature in its residual is
+        s / V: bin-by-bin stat absorbs the fraction 1 - s of it), each jackknife
+        term being separately profiled, to leading order
 
-            q_b V = s [e^2 - e (Delta_A + Delta_B) + Delta_A Delta_B].
+            q_b V = s [e^2 - (k-1)/k sum_r Delta_r^2].
 
         So q is a weighted chi2, sum_b lambda_b z_b^2 with lambda_b = s_b (1 +
         rho_b), minus the fitted parameters, plus an approximately Gaussian G of
 
             mean  -sum_b s_b rho_b
-            var    sum_b s_b^2 [2 rho_b^2 + (1 + rho_b) rho_b (a - b)^2 / (a b)].
+            var    sum_b s_b^2 2 rho_b^2 / (k - 1).
 
         Without bin-by-bin stat (s = 1) the mean is nbins: the MC fluctuations
-        cancel in the cross-fit chi2 sum_b D_b (y - n_A)(y - n_B). With it the
-        mean is sum_b s_b = sum_b 1 / (1 + rho_b) for s = 1 / (1 + rho); a
+        cancel in the cross-fit chi2 k/(k-1) sum_{f != g} (y/k - n_f) (y/k - n_g)
+        / V, n_f the raw fold predictions. With it the mean is sum_b s_b = sum_b 1 / (1 + rho_b) for s = 1 / (1 + rho); a
         mismodelling shift d_b still raises E[q_b] by d_b^2 / (V_b + sigma_b^2),
         as in the ordinary test. q excludes the bin-by-bin stat compensator
         (mcstat_bb_compensator_value), an offset of order sum_b rho_b. The weighted chi2 is moment-matched to
@@ -3439,7 +3431,6 @@ class Fitter:
             trace_AinvH = float(nfloat)
 
         shrink, rho = (np.asarray(v) for v in self._mcstat_gof_bin_inputs())
-        a, b = self.n_half_folds
         lam = shrink * (1.0 + rho)
         mean1 = float(np.sum(lam) + n_constrained - trace_AinvH)
         sum_lam = float(np.sum(lam)) + n_constrained
@@ -3447,9 +3438,7 @@ class Fitter:
         c = sum_lam2 / sum_lam
         nu = mean1 / c
         g_mean = -float(np.sum(shrink * rho))
-        g_var = float(
-            np.sum(shrink**2 * (2 * rho**2 + (1 + rho) * rho * (a - b) ** 2 / (a * b)))
-        )
+        g_var = float(np.sum(shrink**2 * 2 * rho**2)) / (self.n_folds - 1)
         g_sigma = np.sqrt(g_var)
 
         if g_sigma > 0:
@@ -4743,9 +4732,9 @@ class Fitter:
     def _profile_beta(self):
         nexp, norm, beta = self._compute_yields_with_beta(full=False)
         self.bbstat.beta.assign(beta)
-        if self.mcstat_half_beta is not None and self._fold_debias_active():
-            self.mcstat_half_beta.assign(
-                tf.stack([b for _, b in self._profiled_half_terms(profile=True)])
+        if self.mcstat_replica_beta is not None and self._fold_debias_active():
+            self.mcstat_replica_beta.assign(
+                tf.stack([b for _, b in self._profiled_replica_terms(profile=True)])
             )
 
     def _compute_yields(self, inclusive=True, profile=True, full=True):
@@ -5135,14 +5124,14 @@ class Fitter:
         nexp = nexpfullcentral[: self.indata.nbins]
 
         if self._fold_debias_active():
-            # Cross-fit jackknife combination L_cf = w_full L_full - w_A L_A -
-            # w_B L_B (= 2 L_full - 1/2 L_A - 1/2 L_B for even k) of the
-            # profiled likelihoods. The halves average to the full prediction,
-            # so this de-biases the point (gradient = cross-fit score) and the
-            # curvature (cross-half Fisher) regardless of nonlinearity; each
-            # term carries its own bin-by-bin stat beta and constraint
-            # (_jackknife_terms), weighted like its data term. Own point only,
-            # B = 1.
+            # Delete-one jackknife L_cf = k L_full - (k-1)/k sum_r L_r of the
+            # profiled likelihoods, L_r those of the templates without one of the
+            # k folds (2 L_full - 1/2 L_A - 1/2 L_B for two halves). The replicas
+            # average to the full prediction, so this de-biases the point
+            # (gradient = cross-fit score) and the curvature (cross-fold Fisher)
+            # regardless of nonlinearity; each term carries its own bin-by-bin
+            # stat beta and constraint (_jackknife_terms), weighted like its data
+            # term. Own point only, B = 1.
             terms = self._jackknife_terms(
                 nexp[:, 0], None if beta is None else beta[..., 0], profile=profile
             )
@@ -5217,8 +5206,8 @@ class Fitter:
 
     def _mcstat_terms_in_nll(self):
         """Whether the NLL carries MC-stat de-biasing terms: the cross-fit
-        jackknife (_jackknife_terms) or _compute_mcstat_penalty. Their fold and
-        half yields and compensators are built from self.x, so
+        jackknife (_jackknife_terms) or _compute_mcstat_penalty. The replica
+        yields and compensators are built from self.x, so
         _compute_nll_components refuses any point or inputs but the fitter's
         own while they are active."""
         if self._fold_debias_active():
@@ -6550,9 +6539,9 @@ class Fitter:
         With MC-stat de-biasing active, the ordinary likelihood (the
         --mcStatDebias none objective) is minimized first and the de-biased fit
         starts from its minimum (mcstat_warm_start). The de-biased objectives are
-        only locally convex: the Poisson jackknife contains +w y ln n_A, which
-        goes to -infinity as a half prediction n_A -> 0+ while the full one stays
-        positive, and the continuous-M penalty -1/2 theta^T M theta outgrows a
+        only locally convex: the Poisson jackknife contains +(k-1)/k y ln n_r for
+        each leave-one-out replica, which goes to -infinity as its prediction
+        n_r -> 0+ while the full one stays positive, and the continuous-M penalty -1/2 theta^T M theta outgrows a
         Poisson likelihood far from the minimum. A start far from the minimum
         (e.g. the blinding offsets) can then slide away from it. The ordinary
         minimum lies within O(sigma) of the de-biased one, inside its convex
@@ -6731,10 +6720,10 @@ class Fitter:
 
         xval = tf.identity(self.x)
         beta = tf.identity(self.bbstat.beta)
-        half_beta = (
+        replica_beta = (
             None
-            if self.mcstat_half_beta is None
-            else tf.identity(self.mcstat_half_beta)
+            if self.mcstat_replica_beta is None
+            else tf.identity(self.mcstat_replica_beta)
         )
         nll_best = self.reduced_nll().numpy()
         # the main fit's minimizer outcome, which later outputs report (issue
@@ -6763,8 +6752,8 @@ class Fitter:
         finally:
             self.x.assign(xval)
             self.bbstat.beta.assign(beta)
-            if half_beta is not None:
-                self.mcstat_half_beta.assign(half_beta)
+            if replica_beta is not None:
+                self.mcstat_replica_beta.assign(replica_beta)
             self.minimizer_result = minimizer_result
             self._warm_start_info = warm_start_info
             self._fit_preconditioned = fit_preconditioned

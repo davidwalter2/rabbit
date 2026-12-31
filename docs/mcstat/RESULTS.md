@@ -1630,3 +1630,100 @@ templates; 30 data toys with the same templates for comparison):
   unchanged. (`rabbit_fit.py` does not minimize on Asimov, so its point was
   already the generating one; the recentring matters for scans, contours,
   limits and the EDM.)
+
+### §9v. The delete-one jackknife as the objective for any number of folds (rabbit)
+
+Until here the objective divided the folds once into two halves,
+`2L_full − ½L_A − ½L_B`, whatever `k`: the point used one arbitrary split, and more
+folds reduced the noise of the Gauss–Newton curvature only (§9i). It is now the
+delete-one jackknife `k L_full − (k−1)/k Σ_r L_r` (design doc §2b): one likelihood
+with all the simulated events and `k` with one fold left out each. For a linear
+chisq fit its curvature is the complete U-statistic, in both covModes, and its point
+solves `U x = JᵀDy`. For `k = 2` nothing changes (640 arrays of a set of fits compared
+with the previous version: 603 bit-identical, the others within 1.3e−17 relative).
+The split logk stored in the input is that of the leave-one-out samples (§2a), so
+inputs with `k > 2` have to be written again.
+
+**Ensemble.** Toy of §9n with bin-by-bin stat (closed form of
+`test_any_k_matches_numpy` with `V = data + σ²_MC`), 20000 pseudo-experiments for
+each step height; the *same* simulated events divided into 2, 4 or 8 folds. `ρ`:
+noise floor over information along the difference direction; residual and σ in units
+of the median σ for 8 folds; widths are half of the central 68% interval.
+
+| ρ | folds | no minimum | spread of the curvature / information | width of the residual | median σ | width of σ | coverage |
+|---|---|---|---|---|---|---|---|
+| 0.66 | none | 0 | 0.177 | 0.579 | 0.592 | 0.024 | 0.193 |
+| | 2 | 0 | 0.190 | 1.101 | 1.091 | 0.142 | 0.684 |
+| | 4 | 0 | 0.181 | 1.036 | 1.022 | 0.108 | 0.677 |
+| | 8 | 0 | 0.179 | 1.011 | 1.000 | 0.099 | 0.678 |
+| 1.8 | none | 0 | 0.325 | 0.336 | 0.343 | 0.016 | 0.087 |
+| | 2 | 0.04% | 0.372 | 1.208 | 1.150 | 0.413 | 0.700 |
+| | 4 | 0.005% | 0.342 | 1.081 | 1.035 | 0.287 | 0.685 |
+| | 8 | 0 | 0.333 | 1.043 | 1.000 | 0.249 | 0.678 |
+| 4.0 | none | 0 | 0.573 | 0.184 | 0.188 | 0.009 | 0.048 |
+| | 2 | 6.0% | 0.697 | 1.261 | 1.158 | 1.112 | 0.782 |
+| | 4 | 3.0% | 0.615 | 1.162 | 1.046 | 0.748 | 0.729 |
+| | 8 | 2.5% | 0.592 | 1.113 | 1.000 | 0.624 | 0.706 |
+
+The coverage errors are ±0.003. With 8 folds instead of 2 the point scatters 8–14%
+less, σ is 8–14% smaller and its own scatter goes down by 30–44%, at a coverage
+closer to the target. Most of it is there with 4 folds. What remains is the noise of
+the simulated sample: at `ρ = 4` the spread of the curvature is 0.57 without any
+de-biasing, and 2.5% of the samples have no minimum with 8 folds. 144 of the toys
+(ρ = 1.8) were fitted with rabbit, Poisson with gamma-lite bin-by-bin stat: coverage
+0.764 / 0.720 / 0.674 ± 0.04 and width of σ 0.451 / 0.312 / 0.280 for 2 / 4 / 8 folds,
+the same in both covModes.
+
+**On a large fit.** Z→μμ with muon efficiencies determined in situ: 75k bins, 3832
+nuisances (2322 free), the variations split between the folds, bin-by-bin stat,
+Asimov data; protections `--mcStatFoldBound 0.5 --mcStatFoldMinKstat 30` and
+`--mcStatFoldMaxDeviation τ`. Smallest eigenvalues of the de-biased curvature
+relative to the ordinary one, for the same events in 2, 4 and 8 folds:
+
+| folds | τ = 0.1 | τ = 0.05 |
+|---|---|---|
+| 2 | −0.319, −0.005, +0.007 | −0.003, +0.009, +0.013 |
+| 4 | +0.001, +0.006, +0.014 | +0.004, +0.009, +0.016 |
+| 8 | −0.001, +0.008, +0.011 | +0.004, +0.013, +0.016 |
+
+Two different things happen:
+- *One template* (−0.319). With 2 folds a template of 14 expected events makes the
+  curvature negative along a combination of free efficiency parameters: its two
+  halves differ by ±0.33 in the exponent along it, and this one difference gives a
+  noise floor 1.3 times the information. With 4 and 8 folds the estimate for that
+  template is 0.56 and 0.64. Its deviation norm was 0.090 with 2 folds, by chance
+  just below τ, and is 0.24 and 0.33 with 4 and 8: more folds also make the
+  protection recognise such templates.
+- *The sample.* Along the resolution parameters, whose templates carry little
+  information beyond their MC noise, the noise floor is spread over ~5000 templates
+  and does not depend on the folds (0.997 and 1.001 for 4 and 8, against 0.943 of
+  ordinary information and 0.057 of the priors). An unbiased estimate of a curvature
+  that is zero is negative as often as positive, and the smallest of many is
+  negative.
+
+How often this happens was tested with pseudo-samples of the simulation: templates
+carrying the positive part of the de-biased information, plus MC noise redrawn with
+the per-bin covariance seen between the 8 folds, divided into 2, 4 and 8 folds, the
+templates above τ selected anew each time (64 samples, 32 for τ = 0.05; `∞`: the true
+noise floor subtracted). Fraction without a minimum:
+
+| | 2 folds | 4 | 8 | ∞ |
+|---|---|---|---|---|
+| τ = 0.1 | 58 ± 6% | 23 ± 5% | 6 ± 3% | 5 ± 3% |
+| τ = 0.05 | 19 ± 7% | 9 ± 5% | 0 of 32 | |
+| τ = 0.1, resolution priors half as wide | 30 ± 6% | 8 ± 3% | 2 ± 2% | 3 ± 2% |
+| τ = 0.05, resolution priors half as wide | 6 ± 4% | 0 of 32 | 0 of 32 | |
+
+So 8 folds are as good as the true noise floor, and the failures left are single
+templates just below τ. (The truth of the pseudo-samples keeps the positive
+fluctuations of the real sample, so the fractions are somewhat optimistic.) The
+smallest ratio itself is set by the size of the sample: its median is +0.015 with 8
+folds and +0.016 with the true noise floor, and with 2 and 4 times the simulated
+events +0.08 and +0.19 (8 samples). Priors half as wide give +0.10 on the real sample
+with 4 and 8 folds; the data do not constrain these parameters after the
+de-biasing (their uncertainty equals the prior).
+
+Fits to data converge with every number of folds (EDM < 1e−12), and their results
+agree within a tenth of the shift of the de-biasing. The minimization took 21, 35
+and 58 minutes on 96, 96 and 128 CPUs for 2, 4 and 8 folds, with a peak memory of
+286 GB for 8 (dense split logk).

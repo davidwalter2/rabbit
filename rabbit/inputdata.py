@@ -183,9 +183,9 @@ class FitInputData:
                 self.sumw2 = tf.where(kstat == 0.0, self.sumw, self.sumw2)
 
             # MC-stat cross-fit fold templates (optional; present only when a
-            # process was written with a fold_axis), used by the two-half /
-            # k-fold de-biasing in the fitter: [k, nbinsfull, nproc] dense, or in
-            # sparse mode [k, nnz] values on the sparsity pattern of self.norm.
+            # process was written with a fold_axis), used by the k-fold
+            # jackknife de-biasing in the fitter: [k, nbinsfull, nproc] dense, or
+            # in sparse mode [k, nnz] values on the sparsity pattern of self.norm.
             # hsumw2_folds: the per-fold MC-stat variances, same layout.
             if "hnorm_folds" in f.keys():
                 self.norm_folds = maketensor(f["hnorm_folds"])
@@ -204,23 +204,37 @@ class FitInputData:
                 self.sumw2_folds = None
                 self.mcstat_fold_k = None
 
-            # Split-logk fold tensor [k, nbinsfull, nproc, nsyst] (optional;
-            # present only when a systematic was written with a fold_axis). When
-            # absent, two-half de-biasing shares one logk across folds.
+            # Split-logk tensor [k, nbinsfull, nproc, nsyst] (optional; present
+            # only when a systematic was written with a fold_axis): the logk of
+            # the k leave-one-out samples of the jackknife, all the folds but one
+            # (common.leave_one_out_weights; for k = 2 the folds themselves). When
+            # absent, the de-biasing shares one logk across folds.
             if "hlogk_folds" in f.keys():
                 self.logk_folds = maketensor(f["hlogk_folds"])
             else:
                 self.logk_folds = None
 
-            # Sparse split-logk: per-fold logk delta for the folded systs,
-            # [k, nnz, nfolded] on the sparsity pattern of self.norm, + the
-            # folded global syst indices.
+            # Sparse split-logk: logk delta of the leave-one-out samples for the
+            # folded systs, [k, nnz, nfolded] on the sparsity pattern of
+            # self.norm, + the folded global syst indices.
             if "hlogk_folds_delta" in f.keys():
                 self.logk_folds_delta = maketensor(f["hlogk_folds_delta"])
                 self.mcstat_folded_syst_idx = maketensor(f["hmcstat_folded_syst_idx"])
             else:
                 self.logk_folds_delta = None
                 self.mcstat_folded_syst_idx = None
+
+            if (
+                (self.logk_folds is not None or self.logk_folds_delta is not None)
+                and self.mcstat_fold_k > 2
+                and f.attrs.get("mcstat_fold_logk") != "leave_one_out"
+            ):
+                raise RuntimeError(
+                    f"The input has {self.mcstat_fold_k} MC-stat folds with the "
+                    "systematic variations of the single folds; the jackknife "
+                    "needs those of the samples without one fold. Rewrite it with "
+                    "the current TensorWriter (inputs with 2 folds are the same)."
+                )
 
             # compute indices for channels
             ibin = 0

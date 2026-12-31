@@ -237,12 +237,17 @@ if __name__ == "__main__":
             "kfold(8)   fisher   sandwich  chisq",
             dict(debias="kfold", covMode="fisher", k=8),
         ),
+        ("kfold(8)   observed sandwich  chisq", dict(debias="kfold", k=8)),
         ("none       observed sandwich  chisq BBB", dict(debias="none", bbb=True)),
         (
             "continuousM observed sandwich chisq BBB",
             dict(debias="continuousM", bbb=True),
         ),
         ("kfold(2)   observed sandwich  chisq BBB", dict(debias="kfold", bbb=True)),
+        (
+            "kfold(8)   observed sandwich  chisq BBB",
+            dict(debias="kfold", bbb=True, k=8),
+        ),
         ("none       observed sandwich  POISSON", dict(debias="none", poisson=True)),
         ("kfold(2)   observed sandwich  POISSON", dict(debias="kfold", poisson=True)),
     ]

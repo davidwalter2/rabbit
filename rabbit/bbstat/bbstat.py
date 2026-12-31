@@ -600,7 +600,7 @@ class BinByBinStat:
         ``fixed_beta``: the β applied when not profiling (default the stored
         ``self.beta``). ``add_ubeta``: add the dummy ``ubeta`` through which
         callers differentiate by β; off for predictions whose β is not the
-        fit's (the MC-stat de-biasing's half terms). ``beta0`` / ``logbeta0``:
+        fit's (the MC-stat de-biasing's replicas). ``beta0`` / ``logbeta0``:
         the constraint centres the profiled β is solved for (default the
         stored ``self.beta0`` / ``self.logbeta0``), e.g. one toy's randomized β0;
         ``logbeta0`` defaults to ``log_beta0(beta0)`` for a given ``beta0``.
@@ -691,8 +691,8 @@ class BinByBinStat:
                         # for betamask bins so the division is finite, then
                         # set those entries to +inf to exclude them from the
                         # min. The same for an entry whose template is zero
-                        # although it is not masked: an MC-stat fold half with
-                        # no events of the process (its beta is beta0 anyway).
+                        # although it is not masked: an MC-stat replica without
+                        # events of the process (its beta is beta0 anyway).
                         zero_norm = betamask | (norm_profile == 0.0)
                         norm_thresh = tf.where(
                             zero_norm, tf.ones_like(norm_profile), norm_profile
@@ -706,7 +706,7 @@ class BinByBinStat:
                             kstat / norm_thresh,
                         )
                         # a bin with no unmasked non-zero template (e.g. an
-                        # MC-stat half empty for every process) has no
+                        # MC-stat replica empty for every process) has no
                         # constraint: every beta is beta0, any finite threshold
                         min_f = tf.reduce_min(f_thresh, axis=1)
                         min_f = tf.where(
@@ -935,7 +935,7 @@ class BinByBinStat:
                         # clipping. Protect against zero norm_profile for
                         # masked processes (see chisqFit branch above), and
                         # for an unmasked entry with a zero template (an MC-stat
-                        # fold half with no events of the process).
+                        # replica without events of the process).
                         zero_norm = betamask | (norm_profile == 0.0)
                         norm_thresh = tf.where(
                             zero_norm, tf.ones_like(norm_profile), norm_profile
