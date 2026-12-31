@@ -76,6 +76,13 @@ def make_parser():
         help="Only plot the filtered processes",
     )
     parser.add_argument(
+        "--stackOrder",
+        type=str,
+        nargs="*",
+        default=None,
+        help="Process names to force to the BOTTOM of the stack, in that order (bottom first)",
+    )
+    parser.add_argument(
         "--suppressProcsLabel",
         type=str,
         nargs="*",
@@ -1597,6 +1604,18 @@ def main():
         cmap = plt.get_cmap("tab10")
         proc_colors = getattr(config, "process_colors", {})
         colors = [proc_colors.get(p, cmap(i % cmap.N)) for i, p in enumerate(procs)]
+
+    if args.stackOrder:
+        missing = [p for p in args.stackOrder if p not in procs]
+        if missing:
+            raise ValueError(
+                f"--stackOrder names processes not present: {missing}. Available: {procs}"
+            )
+        proc_map = {p: (l, c) for p, l, c in zip(procs, labels, colors)}
+        ordered = list(args.stackOrder) + [p for p in procs if p not in args.stackOrder]
+        procs = ordered
+        labels = [proc_map[p][0] for p in procs]
+        colors = [proc_map[p][1] for p in procs]
 
     outdir = output_tools.make_plot_dir(args.outpath, eoscp=args.eoscp)
 
