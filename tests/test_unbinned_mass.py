@@ -1107,7 +1107,7 @@ def test_unbinned_kernels_and_backgrounds():
     run_checks(parse_args(["--only", "4,5,6,9,10"]))
 
 
-def test_unbinned_mass_reference():
+def test_unbinned_mass_reference(monkeypatch):
     import pytest
 
     args = parse_args(["--only", "1,2,3,7,8"])
@@ -1118,6 +1118,7 @@ def test_unbinned_mass_reference():
     ):
         if not os.path.isfile(path):
             pytest.skip(f"J/psi reference input unavailable: {path}")
+    monkeypatch.syspath_prepend(REF_DIR)
     run_checks(args)
 
 
