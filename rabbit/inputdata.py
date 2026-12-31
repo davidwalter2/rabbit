@@ -111,10 +111,6 @@ class FitInputData:
             else:
                 self.norm = maketensor(f["hnorm"])
                 self.logk = maketensor(f["hlogk"])
-            if "hbetavariations" in f.keys():
-                self.betavar = maketensor(f["hbetavariations"])
-            else:
-                self.betavar = None
 
             # infer some metadata from loaded information
             self.dtype = self.data_obs.dtype
@@ -126,6 +122,7 @@ class FitInputData:
             self.nsystnoconstraint = len(self.systsnoconstraint)
             self.nsignals = len(self.signals)
             self.nsystgroups = len(self.systgroups)
+            self.betavar, self.betavar_procs = self._read_beta_variations(f)
 
             # reference meta data if available
             self.metadata = {}
@@ -288,6 +285,56 @@ class FitInputData:
             from rabbit.auxiliary import read_auxiliary_from_h5
 
             self.auxiliary = read_auxiliary_from_h5(f.get("auxiliary"))
+
+    def _read_beta_variations(self, f):
+        """Read compact masked-bin responses or the original full-bin layout."""
+        responses = f.get("hbetavariations")
+        indices = f.get("hbetavariationsprocs")
+        if responses is None:
+            if indices is not None:
+                raise ValueError("hbetavariationsprocs requires hbetavariations")
+            return None, None
+        if self.sparse:
+            raise NotImplementedError("Sparse inputs do not support beta variations")
+
+        if indices is None:
+            # Older files include zero rows for the unmasked bins and a column
+            # for every process. Only slice after verifying that full shape.
+            procs = np.arange(self.nproc, dtype=np.int64)
+            expected = (self.nbinsfull, self.nbins, self.nproc)
+        else:
+            if (
+                indices.ndim != 1
+                or not 0 < indices.size <= self.nproc
+                or not np.issubdtype(indices.dtype, np.integer)
+            ):
+                raise ValueError(
+                    "hbetavariationsprocs must be a nonempty vector of process indices"
+                )
+            procs = indices[...]
+            if (
+                np.any(procs < 0)
+                or np.any(procs >= self.nproc)
+                or np.unique(procs).size != procs.size
+            ):
+                raise ValueError(
+                    f"hbetavariationsprocs requires unique indices in [0, {self.nproc})"
+                )
+            procs = procs.astype(np.int64, copy=False)
+            expected = (self.nbinsmasked, self.nbins, procs.size)
+
+        # The writer flattens the data for chunked I/O. Validate before
+        # materializing a potentially large tensor on the device.
+        shape = responses.attrs.get("original_shape", responses.shape)
+        if not np.array_equal(shape, expected) or responses.size != np.prod(expected):
+            raise ValueError(
+                f"hbetavariations has shape {shape} and {responses.size} entries, "
+                f"expected shape {expected}"
+            )
+        beta = maketensor(responses)
+        if indices is None:
+            beta = beta[self.nbins :]
+        return beta, procs
 
     @tf.function
     def expected_events_nominal(self):

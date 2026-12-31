@@ -236,6 +236,7 @@ class ShardIndataView:
         # einsum("ijk,jk->ik")), hence genuinely unshardable -- _build_shards
         # refuses the non-None case rather than slicing it wrongly.
         self.betavar = indata.betavar
+        self.betavar_procs = getattr(indata, "betavar_procs", None)
 
 
 class ShardParamModel:
@@ -432,12 +433,8 @@ class MultiDeviceFitter(Fitter):
             # answer rather than an error, and lite mode is the documented
             # multi-device path anyway. Drop it if the combination is wanted.
             raise NotImplementedError(
-                "--binByBinStatMode full with a per-bin beta covariance "
-                "(indata.betavar) is not supported in multi-device mode "
-                "(--nDevices > 1): betavar is bin x bin and the full-mode "
-                "profile contracts over the bin axis, so it cannot be split "
-                "along with the rest. Use --binByBinStatMode lite, or run "
-                "single-device."
+                "Inputs with beta variations couple masked bins to observed "
+                "bins across shards. Use --nDevices 1 with --binByBinStatMode full."
             )
         # Drop the previous generation before allocating the next one. The
         # old shard tensors stay reachable through the old graph closures

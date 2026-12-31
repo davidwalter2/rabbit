@@ -2005,13 +2005,17 @@ class TensorWriter:
             else:
                 slices.append(slice(under, under + ax.size))
         variation = variation[tuple(slices)]
-        variation = variation.reshape((*norm.shape, -1))
-
-        if variation.shape[-1] != self.nbinschan[source_channel]:
+        # Validate each axis before flattening. A different partition of the
+        # same number of bins would silently correlate the wrong bins.
+        dest_shape = tuple(a.extent if flow else a.size for a in dest_axes)
+        source_shape = tuple(a.size for a in source_axes)
+        if variation.shape != dest_shape + source_shape:
             raise RuntimeError(
-                f"Beta variations have {variation.shape[-1]} source bins, but channel "
-                f"{source_channel} has {self.nbinschan[source_channel]}"
+                f"Beta variations have shape {variation.shape}, expected destination "
+                f"bins {dest_shape} in {dest_channel} and source bins {source_shape} "
+                f"in {source_channel}"
             )
+        variation = variation.reshape((*norm.shape, -1))
         if not np.all(np.isfinite(variation)):
             raise RuntimeError(
                 f"{np.sum(~np.isfinite(variation))} NaN or Inf values in the beta "
@@ -3040,7 +3044,22 @@ class TensorWriter:
                 logk = np.zeros([nbinsfull, nproc, 2, nsyst], self.dtype)
 
             if self.has_beta_variations:
-                beta_variations = np.zeros([nbinsfull, nbins, nproc], self.dtype)
+                # only the masked bins (at the end of the bin axis) and the
+                # processes with variations are stored, the full
+                # [nbinsfull, nbins, nproc] tensor would be mostly zeros and
+                # does not fit in memory for large tensors
+                beta_procs = [
+                    iproc
+                    for iproc, proc in enumerate(procs)
+                    if any(
+                        proc in source
+                        for dest in self.dict_beta_variations.values()
+                        for source in dest.values()
+                    )
+                ]
+                beta_variations = np.zeros(
+                    [nbinsfull - nbins, nbins, len(beta_procs)], self.dtype
+                )
 
             # Split-logk tensor: built only when at least one systematic was
             # added with a fold_axis. Same trailing shape as the full `logk`
@@ -3143,6 +3162,11 @@ class TensorWriter:
                     ) in self.dict_beta_variations[chan].items():
                         if proc not in source_channel_dict:
                             continue
+                        if proc not in self.dict_norm[source_channel]:
+                            raise RuntimeError(
+                                f"Beta variations of {proc} in {chan} require a "
+                                f"nominal process in source channel {source_channel}"
+                            )
                         # find the bins of the source channel
                         ibin_start = 0
                         for c, nb in self.nbinschan.items():
@@ -3160,7 +3184,9 @@ class TensorWriter:
 
                         beta_vars = source_channel_dict[proc]
                         beta_variations[
-                            ibin : ibin + nbinschan, ibin_start:ibin_end, iproc
+                            ibin - nbins : ibin - nbins + nbinschan,
+                            ibin_start:ibin_end,
+                            beta_procs.index(iproc),
                         ] = beta_vars
 
                 ibin += nbinschan
@@ -3376,6 +3402,9 @@ class TensorWriter:
             if self.has_beta_variations:
                 nbytes += h5pyutils_write.writeFlatInChunks(
                     beta_variations, f, "hbetavariations", maxChunkBytes=self.chunkSize
+                )
+                f.create_dataset(
+                    "hbetavariationsprocs", data=np.array(beta_procs, dtype="int64")
                 )
                 beta_variations = None
 
