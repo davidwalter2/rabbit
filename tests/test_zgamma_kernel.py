@@ -69,7 +69,9 @@ from tests.test_unbinned_mass import _trust_exact  # noqa: E402
 REF_LINESHAPE_DIR = "/work/submit/david_w/ZMass/calibration_studies/lineshape"
 
 try:  # keep the box polite; must happen before the runtime is initialised
-    tf.config.threading.set_intra_op_parallelism_threads(16)
+    tf.config.threading.set_intra_op_parallelism_threads(
+        int(os.environ.get("TF_NUM_INTRAOP_THREADS", 16))
+    )
 except RuntimeError:
     pass
 
@@ -158,7 +160,7 @@ def _sample(z, values, n, rng):
 # ---------------------------------------------------------------------------
 # 1. the lineshape itself
 # ---------------------------------------------------------------------------
-def test_lineshape(args):
+def check_lineshape(args):
     print("\n=== 1. lineshape vs the reference implementation ===")
     ok = True
     z = ZGammaLineshape(window=tuple(args.window), nm=args.nm, nfft=args.nfft)
@@ -229,7 +231,7 @@ def test_lineshape(args):
 # ---------------------------------------------------------------------------
 # 2. the characteristic function
 # ---------------------------------------------------------------------------
-def test_cf(args):
+def check_cf(args):
     print("\n=== 2. characteristic function ===")
     ok = True
     z = ZGammaLineshape(window=tuple(args.window), nm=args.nm, nfft=args.nfft)
@@ -307,7 +309,7 @@ def test_cf(args):
 # ---------------------------------------------------------------------------
 # 3. gradients
 # ---------------------------------------------------------------------------
-def test_gradients(args):
+def check_gradients(args):
     print("\n=== 3. gradients vs finite differences ===")
     ok = True
     rng = np.random.default_rng(7)
@@ -386,7 +388,7 @@ def make_toy(args):
     return z, sigma, m_obs
 
 
-def test_closure(args, toy):
+def check_closure(args, toy):
     print("\n=== 4. toy closure: fit m_Z and Gamma_Z ===")
     z, sigma, m_obs = toy
     term = _z_term(
@@ -444,7 +446,7 @@ def test_closure(args, toy):
     return ok, res.x, err
 
 
-def test_wrong_kernel(args, toy, ref=None):
+def check_wrong_kernel(args, toy, ref=None):
     print("\n=== 5. the same toy fitted with a Breit-Wigner kernel ===")
     z, sigma, m_obs = toy
     term = _z_term(
@@ -507,7 +509,7 @@ def test_wrong_kernel(args, toy, ref=None):
 # ---------------------------------------------------------------------------
 # 6. datacard round trip
 # ---------------------------------------------------------------------------
-def test_datacard(args):
+def check_datacard(args):
     print("\n=== 6. datacard round trip and UnbinnedParams ===")
     import json
     import tempfile
@@ -621,7 +623,7 @@ def test_datacard(args):
 
 
 # ---------------------------------------------------------------------------
-def test_modifiers(args):
+def check_modifiers(args):
     """Test 7: ``terms``, ``acceptance`` and the multiplicative FSR fold."""
     import json
 
@@ -802,7 +804,7 @@ def _point_table(u, w, m_lo=50.0, m_hi=200.0, eps=1e-9):
     }
 
 
-def test_fsr_table(args):
+def check_fsr_table(args):
     """Test 8: the FSR fold built from a cell-integrated kernel table."""
     import json
     import os
@@ -1051,7 +1053,7 @@ def test_fsr_table(args):
     return ok
 
 
-def parse_args():
+def parse_args(argv=None):
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -1076,37 +1078,41 @@ def parse_args():
     p.add_argument("--gz-true", type=float, default=-40.0, help="MeV offset")
     p.add_argument("--ref-dir", default=REF_LINESHAPE_DIR)
     p.add_argument("--skip", type=int, nargs="*", default=[])
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
-def main():
-    args = parse_args()
+def main(argv=None):
+    args = parse_args(argv)
     results = {}
     if 1 not in args.skip:
-        results["1 lineshape"] = test_lineshape(args)
+        results["1 lineshape"] = check_lineshape(args)
     if 2 not in args.skip:
-        results["2 characteristic function"] = test_cf(args)
+        results["2 characteristic function"] = check_cf(args)
     if 3 not in args.skip:
-        results["3 gradients"] = test_gradients(args)
+        results["3 gradients"] = check_gradients(args)
     if 4 not in args.skip or 5 not in args.skip:
         toy = make_toy(args)
         if 4 not in args.skip:
-            results["4 toy closure"] = test_closure(args, toy)[0]
+            results["4 toy closure"] = check_closure(args, toy)[0]
         if 5 not in args.skip:
-            results["5 wrong kernel"] = test_wrong_kernel(args, toy)
+            results["5 wrong kernel"] = check_wrong_kernel(args, toy)
     if 6 not in args.skip:
-        results["6 datacard round trip"] = test_datacard(args)
+        results["6 datacard round trip"] = check_datacard(args)
     if 7 not in args.skip:
-        results["7 terms/acceptance/FSR"] = test_modifiers(args)
+        results["7 terms/acceptance/FSR"] = check_modifiers(args)
     if 8 not in args.skip:
-        results["8 FSR kernel table"] = test_fsr_table(args)
+        results["8 FSR kernel table"] = check_fsr_table(args)
 
     print("\n" + "=" * 62)
     for k, v in results.items():
         tag = "SKIP" if v is None else ("PASS" if v else "FAIL")
         print(f"  {k:<32s} {tag}")
     print("=" * 62)
-    return 0 if all(v is not False for v in results.values()) else 1
+    return 0 if all(v is None or bool(v) for v in results.values()) else 1
+
+
+def test_zgamma_kernel():
+    assert main([]) == 0
 
 
 if __name__ == "__main__":
