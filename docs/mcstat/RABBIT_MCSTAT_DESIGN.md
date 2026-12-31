@@ -42,10 +42,9 @@ the delete-one jackknife (§2b): one likelihood with all the simulated events an
 standard inverse-Hessian covariance *and* both the bread and meat of the de-biased
 sandwich. `observed` = the autograd Hessian `∇²L` (data-conditional; Efron–Hinkley);
 `fisher` = the Gauss–Newton/expected information `JᵀD J` (`J=∂n/∂θ` JVP, `D=diag(ℓ'')`;
-lower-variance, cheaper, finite-MC-cleaner). Both are valid and consistent in every
-case — the only rule is to use the **same** mode for bread and meat (and the
-standard cov), so the sandwich is a coherent robust covariance and `H−A=M` holds
-cleanly (exactly in `fisher` mode; with matching residual·∂²μ terms in `observed`).
+lower-variance, cheaper, finite-MC-cleaner). Use the same mode for both factors in the sandwich.
+The identity `H−A=M` for a fixed curvature penalty applies to continuous-M.
+For the fold estimator, §2c gives the contributions to each factor.
 Compose with existing `--binByBinStat*` (BB-lite supplies σ_MC; the debias supplies
 the curvature de-bias + coverage). Keep BB-lite ON.
 
@@ -241,9 +240,8 @@ de-bias the nominal noise. Split logk only for systematics whose up/down
 histograms reuse the nominal MC sample.
 
 The split logk is that of the **leave-one-out samples**, not of the single folds:
-sample `r` holds all the folds but fold `k−1−r` (`common.leave_one_out_weights`, the
-one definition shared by the writer and the fitter; for `k = 2` the samples are the
-folds themselves), and its logk is the one the writer would give the systematic if
+sample `r` omits fold `k−1−r` (`common.leave_one_out_sums` and
+`Fitter._leave_one_out_templates`). At `k = 2` each sample is one original fold, and its logk is the one the writer would give the systematic if
 only those events had been simulated, with the same `kfactor` and symmetrization.
 It cannot be recovered from the logk of the single folds: `Σ_g N_g e^{κ_g} ≠ N e^κ`
 beyond first order, and the pair symmetrization and `kfactor` are not linear in
@@ -256,19 +254,26 @@ into `SymAvg` and `SymDiff` in every leave-one-out sample, as for the full pair
 (`TensorWriter.fold_symmetrize_modes`). A folded systematic gets the full logk
 (`(k−1)/k` of it for the additive `normal` form) in every sample in the bins where
 its process has no fold structure (a negative fold, or no MC-stat variance), and
-the full relative variation in the samples with fewer effective MC events
-`sumw^2/sumw2` than `TensorWriter(mcstat_fold_min_kstat=3)` (on by default, 0
-disables it): the full logk for `log_normal`, the full additive variation times
-the sample's share of the nominal for `normal` (so that a proportional variation
-stays proportional). There the variation of the sample is the ratio of two sums
-dominated by their noise (e.g. cancelling negative weights), and its logk can be
-arbitrarily large. This
-threshold is per sample and changes the folded systematics only; the fitter's
-`--mcStatFoldMinKstat` (off by default, below) instead uses the full-sample kstat
-of a (bin, process) template and takes the whole template, nominal and logk, out
-of the fold structure. An empty sample has no `log_normal` variation (its logk is
-0); an additive `normal` variation of an empty sample is kept, since it is part of
-the full one, unless the full template is empty.
+the full relative variation in **every** replica if any replica falls below
+`TensorWriter(mcstat_fold_min_kstat=3)` effective events (`sumw²/sumw2`, 0 disables
+the cut). Applying this cut to only some replicas can change the first-order
+response to a nuisance. In a bin with fold counts `[2,1,1,0]` and an additive
+shift `[0.4,0,0,0]`, replacing just the smallest replica's shift gives a
+jackknife response of 0.2. Applying the full relative shift to all four restores
+0.4. For `log_normal` the writer uses the full logk. For `normal` it multiplies
+the full additive shift by the sample's fraction of the nominal.
+
+The fitter's `--mcStatFoldMinKstat` uses the full sample's effective count.
+It removes both the nominal and the variations from the split in that bin.
+If any multiplicative ratio is undefined (empty nominal or varied sample,
+or a sign flip), all replicas share the full slope in that bin for that
+systematic. This preserves migrations that a zero nominal cannot represent by
+multiplication and supplies the slope at the mean split. Additive migrations into
+an empty replica are retained unless the full template is empty or the
+low-count rule applies. `zero_syst_low_neff` zeros the full and replica
+slopes together. New files record
+`mcstat_fold_variation_policy = "shared_per_bin"`. The reader warns about older
+split inputs. Regenerate them to pick up these changes.
 
 **On `write()`** — extra HDF5 datasets (attributes `mcstat_fold_k` = `k` and
 `mcstat_fold_logk` = `"leave_one_out"`):
@@ -285,15 +290,18 @@ the full one, unless the full template is empty.
   where shared entries replicate the full logk — unchanged for `log_normal`,
   `(k−1)/k` of it for the additive `normal` form, the share of the events in the
   sample; sparse `hlogk_folds_delta` `[k, nnz, nfolded]`, the delta against the full
-  logk over the folded systematics only (`log_normal`, symmetric), plus
-  `hmcstat_folded_syst_idx`. Inputs with `k > 2` written before (attribute
+  logk over symmetric folded systematics only, plus `hmcstat_folded_syst_idx`.
+  Sparse additive shifts store `k/(k−1) · shift_sample − shift_full` and require
+  the attribute `mcstat_fold_additive_delta = "full_normalization"`. Inputs with `k > 2` written before (attribute
   `mcstat_fold_logk` missing: logk of the single folds) are refused; for `k = 2` the
   two are the same;
 - the existing full `hsumw`/`hnorm`/`hlogk` unchanged (`= Σ_f folds`).
 `inputdata.py` loads `indata.norm_folds`, `indata.sumw2_folds`, `indata.logk_folds`,
 `indata.logk_folds_delta` (`None` ⇒ unavailable). Storage: `k×` the nominal
-templates (`k×nnz` in sparse mode); logk only ×k for the systematics actually
-folded.
+templates (`k×nnz` in sparse mode). Dense split logk includes all systematic
+columns. Sparse storage includes only the folded columns. For more than eight
+folds, prefix and suffix sums build every omitted-fold sum in linear time.
+This also avoids subtracting a dominant fold from a rounded total.
 
 **Fitter consumption (the replicas):**
 - replica `r` is the sample without fold `k−1−r` at the full normalization:
@@ -337,8 +345,8 @@ folded.
     the bound. On the W-mass fit the `recoil_stat` pulls grew with κ (rms 0.19,
     0.34, 0.73 for κ = 0.3, 0.5, 0.6 against 0.065 with shared logk) and σ(mW)
     moved by 15%.
-  All the replicas of a template get the same factor, so that their deviations
-  still add up to zero. The weights of the jackknife are `k` and `(k−1)/k`: with a
+  For k > 2 all replicas of a template get the same factor. This preserves a
+  vanishing sum of first-order deviations when the unbounded sum vanishes. The weights of the jackknife are `k` and `(k−1)/k`: with a
   factor of its own for each replica the sum would leave a first-order remainder
   `(k−1)/k Σ_r d_r`, larger than the second-order correction itself. For `k = 2` the
   two halves deviate by opposite amounts to first order, and each has its own
@@ -357,9 +365,8 @@ folded.
   ordinary minimum of the W-mass fit (`k = 2`) `|x| ≤ 0.11` everywhere (99.99% of the
   templates below 0.024). The additive `normal` form is not bounded.
 - Shared logk for noisy templates (`--mcStatFoldMaxDeviation τ`, off by default,
-  0.1 for the W-mass fits). The bound keeps the objective bounded but does not
-  make the noise-floor
-  estimate reliable: it comes from `k − 1` independent fold differences per
+  0.1 for the W-mass fits). Even where the bound protects the
+  expectation term, the noise-floor estimate can be unreliable: it comes from `k − 1` independent fold differences per
   template. On templates of a few MC events with large weights the `k = 2`
   estimate (one difference, as large as the noise itself)
   over-subtracts, the de-biased curvature along the coherent direction of their
@@ -375,8 +382,9 @@ folded.
   `c_r,s = |Δlogkavg| + |Δlogkhalfdiff|`, since they enter the exponent with `θ`
   and `θ α(θ)`, `|α| ≤ 1`. A replica lacks one of `k` folds, so its deviation has
   `1/(k−1)` of the MC-stat variance of the template's variation: with the factor
-  each replica measures that uncertainty for the full sample, and τ means the same
-  for any number of folds (`k = 2`: the plain deviation of a half). `|c_r|₂` is
+  each replica measures that uncertainty on the full-sample scale. The maximum
+  over replicas can still grow with k, so check the fraction flagged when
+  changing k. `|c_r|₂` is
   the largest change of a replica's exponent
   per unit `|θ|` along any combination of nuisances, reached along the most
   unfavourable one (for an asymmetric systematic at `|θ| ≥ 1`). For the additive
@@ -422,8 +430,9 @@ same `c` with `k/(k−1)` times the `1/N_MC`, and the combination removes it, wh
 the likelihood and the parameters. The weights add up to one. For `k = 2` this is the
 two-half jackknife `2L_full − ½L_A − ½L_B`.
 
-For a Gaussian data term, `J_f` the raw derivative templates of the folds
-(`J = Σ_f J_f`), the self terms `J_fᵀDJ_f`, which carry the noise floor, cancel in the
+For a Gaussian data term with derivatives additive across folds, let `J_f`
+be the raw derivative templates of the folds
+(`J = Σ_f J_f`). The self terms `J_fᵀDJ_f`, which carry the noise floor, cancel in the
 Gauss–Newton Hessian:
 
     k JᵀDJ − (k−1)/k Σ_r J_rᵀDJ_r = k/(k−1) Σ_{f≠g} J_fᵀDJ_g ,
@@ -466,23 +475,35 @@ full-sample β to the halves; that gives `e²/(2V) − Σ_rΔ_r²/(4D)` (k = 2),
 removes the floor with `1/D`, over-subtracting by `1 + ρ`; at `ρ ≈ 1` the bread
 went indefinite for every bin-by-bin stat type (RESULTS.md §9u).
 
-Where the bin-by-bin stat variance moves with the parameters (§1b), the
-jackknife's limit is the profiled likelihood at the *true* templates, whose
-residual has variance `D`, not `V`: its gradient `−r²∂V/(2V²)` then has mean
-`−D∂V/(2V²)`, a bias of its own (anti-attenuation, large along weakly constrained
-directions: +1.4 on a true 0.42 at `ρ = 1`, RESULTS.md §9u). The fold objective
-adds the compensator `½Σ_b D_b (1/V_b,ref − 1/V_b(θ))`, of gradient
-`D∂V/(2V²)`, which cancels it exactly at any `θ`. It centres each profiled term on
-its expectation, `(r² − D)/(2V)`; unlike the continuous-M compensator it is not a
-log-likelihood, but an estimating-equation correction. The meat is the curvature of
-the full-sample marginal likelihood (`½Σ log V`), whose score variance keeps the
-template noise.
+Where the bin-by-bin stat variance moves with the parameters (§1b), write
+`V = D + Σ_c u_c²`. Let `S = Σ_c f_c u_c²` be the modeled variance removed by
+the split. Each `f_c` is the fraction of that component's nominal MC variance
+carried by folded processes after opt-outs. Full and dynamic modes use one
+fraction per process. Static multiplicative lite mode has a single scale for
+all active processes, so it uses their aggregate fraction per bin.
+
+In the Gaussian approximation the jackknife leaves `E[r²] = V − S`.
+The fold objective therefore adds the compensator
+
+    ½ Σ_b [ S_b(θ)/V_b(θ) − S_b,ref/V_b,ref ].
+
+This centres the expected profiled term for the noise model. Without any
+split variance it vanishes. If all templates are split it reduces to
+`½Σ_b D_b (1/V_b,ref − 1/V_b(θ))`, which cancels the anti-attenuation of the
+profile (§9u of RESULTS.md). Applying the latter expression to shared
+backgrounds can bias their fitted normalization. The full-sample meat still
+uses the marginal likelihood term `½Σ log V`.
 
 ### 2c. Covariance (sandwich) — same as §1c, both bread & meat follow `--covMode`
 `Σ = A⁻¹ H A⁻¹` with bread `A` = de-biased curvature, meat `H` = full-sample
 curvature, **both in the selected `--covMode`** (don't mix):
-- `fisher`: `A = F_ch = k J̄ᵀDJ̄ − (k−1)/k Σ_r J_rᵀDJ_r`, `H = J̄ᵀDJ̄` (`J_r = ∂n_r/∂θ` of
-  the replicas, `J̄` their mean) → `H − A = M` exactly;
+- For `fisher`, the data terms are `A = k JᵀDJ − (k−1)/k Σ_r J_rᵀDJ_r` and
+  `H = JᵀDJ`, where `J` comes from the full prediction and `J_r` from replica r.
+  For additive fold contributions, `J = mean(J_r)` gives the pairwise identity
+  above. With nonlinear split logk, the mean of the replica slopes can differ
+  from the full slope at order `1/N_MC`. Using the full slope also makes the
+  Fisher and observed data terms agree when all replica residuals vanish
+  at common fixed variance. In general `H − A` need not be positive semidefinite.
 - `observed`: `A = ∇²L_cf` (naive jackknife Hessian), `H = ∇²L_full` → consistent
   (matching residual·∂²μ in both).
 
@@ -500,20 +521,24 @@ templates `F` through the objective itself:
 
 with `v` the stored per-fold variances, per (bin, process): `C` is the covariance
 of the fold templates given their sum, so the full sample, whose noise is the
-full-sample meat's, is held fixed. Given the full sample the score depends on
-the split noise `z` linearly and quadratically, `g = g₀ + Gz + zᵀKz` (for two
-folds purely quadratically: `δΔ`). Propagating `X(z) C X(z)ᵀ` at the realized
+full-sample meat's, is held fixed. Expand the score in the split noise
+`z` to second order, `g ≈ g₀ + Gz + zᵀKz`. For two folds with exchangeable
+responses the linear term vanishes by symmetry. Propagating `X(z) C X(z)ᵀ` at the realized
 split would double the quadratic part: for Gaussian `z`,
 `E[(2Kz)ᵀC(2Kz)] = 4 tr(KCKC) = 2 Var(zᵀKz)` (Isserlis). So `X` is evaluated at the
-realized split and at the mean split `z = 0` (every fold the fold mean `F̄`, so
-every replica's prediction is the full one), and with
+realized split and at the mean split `z = 0` (every fold the fold mean `F̄`, with the stored
+replica variations held fixed), and with
 `L = X(0) = G`, `Q = X(z) − X(0) = 2Kz`
 
     B_split = L C Lᵀ + ½ Q C Qᵀ,
 
 whose expectation is exactly `Var(g | full sample)` for any mix of linear and
-quadratic dependence. `X` is
-never formed: `Xᵀp` is the gradient with respect to
+quadratic dependence under the Gaussian approximation. The
+direct implementation accumulates the weighted scatter with an online mean.
+For a new row y with weight v and previous total weight W, the increment is
+`W v/(W+v) (y−mean)(y−mean)ᵀ`. A zero total gives zero weight. This takes
+k−1 matrix products per contribution and process for the systematic block.
+The autodiff route uses mixed derivatives without forming `X`. `Xᵀp` is the gradient with respect to
 `F` of `p·∇ₓL`, and `Xw` the gradient with respect to `x` of `w·∇_F L`, mixed second
 derivatives of the actual objective (four per column). So every likelihood,
 bin-by-bin stat profile, systematic type and parameter is covered without a
@@ -550,10 +575,10 @@ goes through the same reverse-over-reverse jacobian as the ordinary one
 (`O(nparams)` backward passes, each linear in nbins), and no `[nbins, nparams]`
 Jacobian is materialized. `D` is constant, the curvature of a profiled term:
 `1/(V + σ²_bb)` (chisq), `(C + diag σ²_bb)⁻¹` (covariance fit), `1/(n_ref + σ²_bb)`
-(Poisson, with the shared mean of the replicas' predictions for every term), with
+(Poisson, with the full prediction for every term), with
 `σ²_bb` the variance bin-by-bin stat assigns to the prediction (0 without it). The
-`J_i` are the raw predictions, without β, so the self terms of the folds cancel
-exactly. This drops the residual-dependent curvature of the
+`J_i` are derivatives of the raw predictions without β. Fold self terms
+cancel exactly for additive fold contributions with common weights. This drops the residual-dependent curvature of the
 profile (including the `r²` terms of a parameter-dependent variance) together
 with the compensator that cancels them, so `F` matches the expectation of the
 observed bread.
@@ -567,8 +592,8 @@ term `2r (J∂Vᵀ)_sym/V²` to `−∂V∂Vᵀ/V²`, since the template noise e
 residual and the Jacobian (`E[rJ] = −Σ_c u_c∂u_c = −∂V/2`). The Gauss–Newton form
 therefore adds their expectation, `−½ Σ_b ∂V_b∂V_bᵀ/V_b²`
 (`Fitter._gn_marginal_variance_term`, a zero-residual surrogate in
-`W_b = ½Σ_c u_bc²`). For the fold objective (centred compensator, `E[r²] = D`) they
-cancel exactly and nothing is added. `--covMode observed` uses the actual
+`W_b = ½Σ_c u_bc²`). For the fold objective the profiled term has the centred
+compensator above, with `E[r²] = V − S`, and no marginal term is added. `--covMode observed` uses the actual
 Hessians and is unaffected. One difference remains between the two modes: at the
 fitted point the squared residuals fall short of their expectation, which only
 the observed bread sees (a few percent of the curvature along weak directions,
@@ -679,13 +704,15 @@ sum to one, so `L_cf` vanishes at the saturated point like the ordinary
 likelihood). Only its reference distribution differs (`Fitter.mcstat_gof`).
 Per bin, with `e = y − n` the full residual (variance `V(1+ρ)`, data and MC),
 `Δ_r = n_r − n` the MC deviations of the `k` replicas (independent of `e`; they add up
-to zero, and `(k−1)/k Σ_r Δ_r²` is `σ²_MC` times a χ² with `k−1` degrees of freedom
+to zero to first order, and `(k−1)/k Σ_r Δ_r²` is `σ²_split` times a χ² with `k−1` degrees of freedom
 divided by `k−1`), and `s` the fraction of
 `e` that bin-by-bin stat leaves in the data term (a profiled term's curvature in
 its residual is `s/V`), each jackknife term being separately profiled (§2b), to
 leading order
 
     q_b·V = s·[e² − (k−1)/k Σ_r Δ_r²]
+
+When all MC variance is split,
 
 - without bin-by-bin stat (`s = 1`) this is the cross-fit χ²
   `k/(k−1) Σ_b D_b Σ_{f≠g} (y/k−n_f)(y/k−n_g)` of the raw fold predictions `n_f`
@@ -699,8 +726,11 @@ leading order
 So `q` is a weighted χ² `Σ_b λ_b z_b²` (`λ_b = s_b(1+ρ_b)`, minus the fitted
 parameters: mean `Σλ_b + n_constrained − tr(A⁻¹H)`, `tr(A⁻¹H)` the effective
 number of fitted parameters from the sandwich bread and meat), moment-matched to
-`c·χ²_ν`, plus an approximately Gaussian `G` with mean `−Σs_bρ_b` and variance
-`Σs_b² 2ρ_b²/(k−1)`; the p-value is `P(c·χ²_ν + G ≥ q)`. `q`
+`c·χ²_ν`, plus an approximately Gaussian `G` with mean `−Σs_bρ_split,b` and
+variance `Σs_b² 2ρ_split,b²/(k−1)`. Here `ρ_split = σ²_split/V` uses only
+folded variances, excluding shared backgrounds and opted-out bins.
+The residual still includes all MC variance. Thus the leading mean per bin
+before fitting is `s(1 + ρ − ρ_split)`. The p-value is `P(c·χ²_ν + G ≥ q)`. `q`
 excludes the bin-by-bin stat compensator (an offset of order `Σρ_b`). `s_b`
 is taken from the fit itself, `s_b = 1 − ∂n̂_b/∂y_b` of the profiled prediction,
 so it holds for any bin-by-bin stat type and mode; `ρ_b` is the MC variance of

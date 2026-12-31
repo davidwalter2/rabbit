@@ -245,7 +245,7 @@ def _assert_all_matrices_match_autodiff(f):
 def _make_split_tensor(tmp_path, k, systematic_type, asymmetric):
     """Two folded processes with several folded systematics of independent noise
     in every fold (one with a few noisy bins, so that the bound acts), and a
-    process without MC-stat variance; symmetric or asymmetric tensor."""
+    shared process with zero variance in alternating bins."""
     nb = 9
     ax = hist.axis.Regular(nb, 0.0, 1.0, name="x")
     ax_f = hist.axis.Integer(0, k, name="mcfold", flow=False)
@@ -272,7 +272,7 @@ def _make_split_tensor(tmp_path, k, systematic_type, asymmetric):
     tw.add_data(_h(data, data), "ch0")
     tw.add_process(_fh(a), "A", "ch0", signal=True, fold_axis="mcfold")
     tw.add_process(_fh(b), "B", "ch0", fold_axis="mcfold")
-    tw.add_process(_h(fixed, 0.0), "fixed", "ch0")
+    tw.add_process(_h(fixed, np.where(np.arange(nb) % 2, fixed, 0.0)), "fixed", "ch0")
     kw = {"symmetrize": None if asymmetric else "quadratic", "mirror": False}
     for name, proc, nom, spread in (
         ("s0", "A", a, 0.1),
@@ -421,11 +421,12 @@ def test_tf_trust_exact_caches_and_invalidates_final_hessian(tmp_path):
     assert "_final_hess_state" not in f_frz.minimizer_result
 
 
-def test_kfold_multifold_tanh_uses_autodiff(tmp_path):
-    """The common tanh bound couples replicas for k > 2."""
+@pytest.mark.parametrize("k, scale", [(3, 0.0), (4, 1e-6), (8, 0.7)])
+def test_kfold_multifold_tanh_matches_autodiff(tmp_path, k, scale):
+    """The common tanh bound couples replicas, including near zero."""
     from tests.test_sparse_fit import make_options
 
-    path = _make_split_tensor(tmp_path, 3, "log_normal", asymmetric=False)
+    path = _make_split_tensor(tmp_path, k, "log_normal", asymmetric=True)
     indata = inputdata.FitInputData(str(path), None)
     pm = pmh.load_models([["Ones"]], indata)
     opts = make_options(
@@ -438,10 +439,10 @@ def test_kfold_multifold_tanh_uses_autodiff(tmp_path):
     f = rfitter.Fitter(indata, pm, opts, do_blinding=False)
     f.set_nobs(indata.data_obs, variances=indata.data_var)
     f.defaultassign()
-    assert f._get_direct_hessian() is None
-    assert np.isfinite(f.loss_val_grad_hess()[2]).all()
-    f.mcstat_fold_bound_form = "taper"
-    assert f._get_direct_hessian() is not None
+    rng = np.random.default_rng(42)
+    f.x.assign(f.x.numpy() + rng.normal(0.0, scale, size=f.x.shape))
+    f._profile_beta()
+    _assert_all_matrices_match_autodiff(f)
 
 
 @pytest.mark.parametrize("k", [2, 4])
@@ -616,3 +617,34 @@ def test_mcstat_warm_start_gtol_floor_and_restore(tmp_path, monkeypatch):
         f_err.minimize(mcstat_warm_start=True)
     assert f_err.minimizer_gtol == 1e-6
     assert not f_err._mcstat_debias_suspended
+
+
+@pytest.mark.parametrize(
+    "systematic_type,bound", [("normal", 0), ("log_normal", 0), ("log_normal", 0.5)]
+)
+def test_fold_masks_are_local_to_the_fit(tmp_path, systematic_type, bound):
+    from tests.test_sparse_fit import make_options
+
+    path = _make_split_tensor(tmp_path, 4, systematic_type, asymmetric=True)
+    data = inputdata.FitInputData(str(path), None)
+    original = data.norm_folds, data.sumw2_folds, data.logk_folds
+    pm = pmh.load_models([["Ones"]], data)
+    opts = make_options(
+        mcStatDebias="kfold",
+        mcStatFoldMinKstat=150,
+        mcStatFoldMaxDeviation=0.20,
+        mcStatFoldBound=bound,
+        binByBinStatType="gamma",
+        binByBinStatMode="lite",
+    )
+    f = rfitter.Fitter(data, pm, opts, do_blinding=False)
+    f.set_nobs(data.data_obs, variances=data.data_var)
+    f.defaultassign()
+    assert data.norm_folds is original[0] and data.sumw2_folds is original[1]
+    assert data.logk_folds is original[2] and f.logk_folds is data.logk_folds
+    assert f.mcstat_fold_optout_templates.any()
+    assert f.mcstat_fold_shared_templates.any()
+    assert not (f.mcstat_fold_shared_templates & f.mcstat_fold_optout_templates).any()
+    f.x.assign(f.x.numpy() + np.random.default_rng(13).normal(0.0, 0.3, size=f.x.shape))
+    f._profile_beta()
+    _assert_all_matrices_match_autodiff(f)

@@ -68,6 +68,7 @@ class TensorWriter:
         # per-fold MC-stat variances (sum of w^2 per fold), same layout
         self.dict_sumw2_folds = {}
         self.fold_k = {}  # [channel][process] -> k
+        self.fold_axes = {}  # [channel][process] -> axis, including bin order
         # bins of a folded process written without fold structure (each fold the
         # full template / k): [channel][process] -> bool [nbinschan]
         self.dict_flat_folds = {}
@@ -76,8 +77,8 @@ class TensorWriter:
         # kstat = sumw^2 / sumw2 than mcstat_fold_min_kstat: a folded systematic
         # gets the full variation there, the ratio of two of their sums being
         # dominated by noise (e.g. cancelling negative weights).
-        # [channel][process] -> bool [k, nbinschan]
-        # On by default (3; 0 disables it). It acts per sample and on the folded
+        # [channel][process] -> bool [nbinschan], shared across replicas.
+        # On by default (3; 0 disables it). It acts on the folded
         # systematics only; the fitter's --mcStatFoldMinKstat instead takes whole
         # (bin, process) templates with a small full-sample kstat out of the fold
         # structure (nominal and logk), and is off by default.
@@ -90,9 +91,8 @@ class TensorWriter:
         # half-difference (same shape).
         self.dict_logkavg_folds = {}  # [channel][process][syst] -> [k, nbinschan]
         self.dict_logkhalfdiff_folds = {}  # [channel][process][syst] -> [k, nbinschan]
-        # Their logk delta vs the FULL logk (= logkavg_sample - logkavg_full),
-        # used by the SPARSE split-logk path (multiply the shared systematic factor
-        # by exp(delta . theta)). [channel][process][syst] -> [k, nbinschan].
+        # Sparse split logk: delta vs the full variation, both at full
+        # normalization. [channel][process][syst] -> [k, nbinschan].
         self.dict_logk_folds_delta = {}
         # continuous-M moment terms (add_mc_stat_moment): term name -> the
         # per-bin variance convention of M's denominator
@@ -326,6 +326,24 @@ class TensorWriter:
         self.dict_norm[channel][name] = norm
         self.dict_sumw2[channel][name] = sumw2
 
+    def _fold_array(self, h, axis, flow, variance=False):
+        """Read all folds in one view. Channel flow bins follow the channel
+        setting. A populated fold underflow or overflow would enter the full
+        projection without belonging to any replica."""
+        a = h.axes[axis]
+        values = h.variances(flow=True) if variance else h.values(flow=True)
+        if values is None:
+            raise ValueError("The fold histogram has no variances: use weight storage.")
+        values = np.moveaxis(values, axis, 0)
+        start = int(a.traits.underflow)
+        if (start and np.any(values[0])) or (a.traits.overflow and np.any(values[-1])):
+            raise ValueError("Nonempty flow bin on the MC-stat fold axis")
+        if flow:
+            values = values[start : start + a.size]
+        else:
+            values = np.moveaxis(h.variances() if variance else h.values(), axis, 0)
+        return np.array(values, dtype=self.dtype, order="C").reshape(a.size, -1)
+
     def _add_process_folded(self, h, name, channel, signal, variances, fold_axis):
         """Add a process whose histogram carries an extra MC-stat fold axis.
 
@@ -354,7 +372,8 @@ class TensorWriter:
         in dense mode; in sparse mode `[k, nnz]` values on the sparsity pattern
         of the (sparse) nominal norm, so the folds keep its sparsity.
         """
-        self._check_hist_and_channel(h, channel)
+        # add_process checks the channel axes after projecting out the fold
+        # axis, which need not be last.
         # resolve the fold axis (by name or index) and its size k
         ax_names = [a.name for a in h.axes]
         if isinstance(fold_axis, str):
@@ -370,20 +389,10 @@ class TensorWriter:
             raise ValueError(f"fold_axis must have size >= 2, got {k}")
 
         flow = self.channels[channel]["flow"]
-        # per-fold flat templates and the projected-out full template
-        folds = []
-        fold_vars = []
-        for f in range(k):
-            hf = h[{fold_idx: f}]
-            folds.append(self.get_flat_values(hf, flow))
-            if hf.variances() is None:
-                raise ValueError(
-                    f"The fold histogram of {name} has no variances: the per-fold "
-                    "MC-stat variances are needed (fill it with weight storage)."
-                )
-            fold_vars.append(self.get_flat_variances(hf, flow))
-        norm_folds = np.stack(folds, axis=0)  # [k, nbinschan]
-        sumw2_folds = np.stack(fold_vars, axis=0)  # [k, nbinschan]
+        norm_folds = self._fold_array(h, fold_idx, flow)
+        sumw2_folds = self._fold_array(h, fold_idx, flow, variance=True)
+        if np.any(sumw2_folds < 0.0):
+            raise ValueError("Negative variances encountered")
         if not np.all(np.isfinite(norm_folds)) or not np.all(np.isfinite(sumw2_folds)):
             raise RuntimeError(
                 f"NaN or Inf values encountered in fold templates for {name}!"
@@ -398,20 +407,21 @@ class TensorWriter:
                 var_hist > 0.0, var_given / np.where(var_hist > 0.0, var_hist, 1.0), 1.0
             )
             sumw2_folds = sumw2_folds * scale[None, :]
-        # bins written without fold structure
-        flat = np.zeros(norm_folds.shape[1], dtype=bool)
-        if not np.any(sumw2_folds):
+        # An override can declare only some bins free of MC noise.
+        flat = ~np.any(sumw2_folds, axis=0)
+        if np.any(flat):
+            fixed = full[flat]
+            if not self.allow_negative_expectation:
+                fixed = np.maximum(fixed, 0.0)
+            norm_folds[:, flat] = fixed / k
+        if np.all(flat):
             # declared without MC-stat uncertainty (e.g. excluded from
             # bin-by-bin stat): MC-stat-exempt like a process without folds,
             # so the de-biasing does not act on noise declared absent
-            flat[:] = True
             logger.info(
                 f"Process {name} in channel {channel} has no MC-stat variance: "
                 "written without fold structure (MC-stat-exempt)."
             )
-            if not self.allow_negative_expectation:
-                full = np.maximum(full, 0.0)  # as add_process stores it
-            norm_folds = np.broadcast_to(full / k, norm_folds.shape).copy()
         elif not self.allow_negative_expectation:
             # add_process clips the full template at zero; the folds must keep
             # summing to the stored template and every leave-one-out prediction
@@ -422,7 +432,7 @@ class TensorWriter:
             if np.any(bad):
                 norm_folds[:, bad] = np.maximum(full[bad], 0.0)[None, :] / k
                 sumw2_folds[:, bad] = 0.0
-                flat = bad
+                flat |= bad
                 logger.warning(
                     f"Process {name} in channel {channel}: {np.count_nonzero(bad)} "
                     "bins have a negative fold template (negative weights); they "
@@ -441,24 +451,26 @@ class TensorWriter:
         )
         # leave-one-out samples with too few effective MC events for a variation
         # of their own
-        loo = common.leave_one_out_weights(k)
-        low_kstat = (loo @ norm_folds) ** 2 < self.mcstat_fold_min_kstat * (
-            loo @ sumw2_folds
-        )
+        low_kstat = common.leave_one_out_sums(
+            norm_folds
+        ) ** 2 < self.mcstat_fold_min_kstat * common.leave_one_out_sums(sumw2_folds)
         if np.any(low_kstat):
             logger.info(
                 f"Process {name} in channel {channel}: {np.count_nonzero(low_kstat)} "
                 "leave-one-out sample entries (in "
                 f"{np.count_nonzero(np.any(low_kstat, axis=0))} bins) have fewer "
-                f"than {self.mcstat_fold_min_kstat} effective MC events; folded "
-                "systematics use the full variation there."
+                f"than {self.mcstat_fold_min_kstat} effective MC events. All "
+                "replicas in those bins use the full relative variation."
             )
 
         self.dict_norm_folds[channel][name] = norm_folds.astype(self.dtype)
         self.dict_sumw2_folds[channel][name] = sumw2_folds.astype(self.dtype)
         self.dict_flat_folds[channel][name] = flat
-        self.dict_low_kstat_folds[channel][name] = low_kstat
+        # Sharing just one noisy replica leaves a first-order remainder in
+        # the jackknife score. Use the same decision for the entire template.
+        self.dict_low_kstat_folds[channel][name] = np.any(low_kstat, axis=0)
         self.fold_k[channel][name] = k
+        self.fold_axes[channel, name] = h.axes[fold_idx]
 
     def _common_fold_k(self):
         """Number of MC-stat folds, or None if no process was added with a
@@ -1528,8 +1540,8 @@ class TensorWriter:
                    fold axis out. Omit (default) to share one logk across folds
                    (recommended; the dominant nominal-template noise is already
                    de-biased by the split of the nominal).
-                   Minimal support: dense, single-hist (mirror=True), no other
-                   extra syst axes.
+                   Use a single histogram or an up/down pair with no other
+                   extra axes. Sparse split logk requires symmetric variations.
         syst_axes: optional list of axis names in h that represent independent systematics.
                    If None (default) and h is a hist-like object with axes beyond the channel,
                    the extra axes are auto-detected and each bin combination becomes a separate
@@ -1702,7 +1714,7 @@ class TensorWriter:
         kfactor and symmetrization (which the variations of the single folds do
         not determine). In sparse mode only the delta against the full logk is
         stored, over the folded systematics and the sparse norm pattern
-        (log_normal, symmetric only).
+        (symmetric only, additive shifts at full normalization).
 
         `h` is either a single histogram (mirror=True, symmetric) or a list
         [up, down] of two histograms (asymmetric); both must carry the named
@@ -1713,13 +1725,13 @@ class TensorWriter:
         In the bins the process was written without fold structure (a negative
         fold, or no MC-stat variance) every sample gets the full logk ((k - 1) / k
         of it for the additive normal form), so that the systematic adds no fold
-        structure there either; so does a sample with fewer effective MC events
-        (its own sumw^2 / sumw2) than mcstat_fold_min_kstat (3 by default), whose
-        own variation is the ratio of two sums dominated by their noise. For the
+        structure there either. If any leave-one-out sample falls below
+        mcstat_fold_min_kstat (3 by default), all samples in the bin take
+        the full relative variation to preserve the linear response. For the
         additive normal form such a sample gets the full variation times its
         share of the nominal, i.e. the full relative variation, as log_normal. An
-        empty sample has no log_normal variation; an additive one keeps its own,
-        as long as the full template is not empty."""
+        undefined log ratio in one replica also shares the full slope
+        across all replicas. An additive one can have migrations even if empty."""
         is_pair = isinstance(h, (list, tuple))
         h0 = h[0] if is_pair else h
         if self.sparse and self._issparse(h0):
@@ -1765,13 +1777,13 @@ class TensorWriter:
         systematic_type = "normal" if add_to_data_covariance else self.systematic_type
 
         # nominal and varied templates of the k leave-one-out samples
-        loo = common.leave_one_out_weights(k)
-        norm_loo = loo @ norm_folds
+        norm_loo = common.leave_one_out_sums(norm_folds)
 
         def loo_values(h):
-            return loo @ np.stack(
-                [self.get_flat_values(h[{fold_idx: f}], flow=flow) for f in range(k)]
-            )
+            if h.axes[fold_idx] != self.fold_axes[channel, process]:
+                raise ValueError("Systematic and nominal MC-stat fold axes differ")
+            values = common.leave_one_out_sums(self._fold_array(h, fold_idx, flow))
+            return norm_loo + values if as_difference else values
 
         diff_fact = np.sqrt(3.0) if symmetrize == "quadratic" else 1.0
 
@@ -1787,6 +1799,8 @@ class TensorWriter:
                 return 0.5 * (lu + ld), 0.5 * diff_fact * (lu - ld)
             return 0.5 * (lu + ld), 0.5 * (lu - ld)
 
+        # Project once, reusing the same histograms to register the full variation.
+        h_full = [v[{fold_idx: sum}] for v in h] if is_pair else h[{fold_idx: sum}]
         # full logkavg (vs the full nominal) for the sparse split-logk delta
         norm_full = self.dict_norm[channel][process]
         if self._issparse(norm_full):
@@ -1794,8 +1808,8 @@ class TensorWriter:
             _dense[norm_full.indices] = norm_full.data
             norm_full = _dense
         if is_pair:
-            up_full = self.get_flat_values(h[0][{fold_idx: sum}], flow=flow)
-            down_full = self.get_flat_values(h[1][{fold_idx: sum}], flow=flow)
+            up_full = self.get_flat_values(h_full[0], flow=flow)
+            down_full = self.get_flat_values(h_full[1], flow=flow)
             if as_difference:
                 up_full = norm_full + up_full
                 down_full = norm_full + down_full
@@ -1807,7 +1821,7 @@ class TensorWriter:
             )
             logkavg_full, logk2_full = pair_logk(lu_full, ld_full)
         else:
-            syst_full = self.get_flat_values(h[{fold_idx: sum}], flow=flow)
+            syst_full = self.get_flat_values(h_full, flow=flow)
             if as_difference:
                 syst_full = norm_full + syst_full
             logkavg_full = self.get_logk(
@@ -1824,10 +1838,10 @@ class TensorWriter:
         down_loo = loo_values(h[1]) if is_pair else None
         for r in range(k):
             norm_r = norm_loo[r]
-            up_r = norm_r + up_loo[r] if as_difference else up_loo[r]
+            up_r = up_loo[r]
             lu = self.get_logk(up_r, norm_r, kfactor, systematic_type=systematic_type)
             if is_pair:
-                down_r = norm_r + down_loo[r] if as_difference else down_loo[r]
+                down_r = down_loo[r]
                 ld = -self.get_logk(
                     down_r, norm_r, kfactor, systematic_type=systematic_type
                 )
@@ -1844,13 +1858,21 @@ class TensorWriter:
         # sample's share of the nominal, its relative variation too ((k - 1) / k
         # where the folds are equal, i.e. without fold structure, as for a shared
         # systematic, and where they are not all non-negative with a positive sum)
-        shared = np.zeros(norm_folds.shape, dtype=bool)
+        shared = np.zeros(norm_full.shape, dtype=bool)
         flat = self.dict_flat_folds[channel].get(process)
         if flat is not None:
-            shared |= flat[None, :]
+            shared |= flat
         low_kstat = self.dict_low_kstat_folds[channel].get(process)
         if low_kstat is not None:
             shared |= low_kstat
+        if systematic_type == "log_normal":
+            # A single undefined ratio (empty or sign-changing template)
+            # cannot describe a migration. Sharing only that sample would
+            # leave an unmatched shift in the other jackknife terms.
+            invalid = norm_loo * up_loo <= 0
+            if is_pair:
+                invalid |= norm_loo * down_loo <= 0
+            shared |= np.any(invalid, axis=0)
         if np.any(shared):
             if systematic_type == "normal":
                 proportional = (norm_full > 0.0) & np.all(norm_folds >= 0.0, axis=0)
@@ -1868,23 +1890,11 @@ class TensorWriter:
                 logk2_folds = np.where(
                     shared, shared_scale * logk2_full[None, :], logk2_folds
                 )
-        # no variation of an empty template, as book_logk does for the full one:
-        # for log_normal an empty sample (get_logk gives it the sign-flip value,
-        # 0 * exp(logk theta) overflows to NaN at large theta); an additive
-        # (normal) variation of an empty sample is finite and part of the full
-        # one, so only an empty full template drops it
-        if systematic_type == "normal":
-            empty = np.broadcast_to(norm_full == 0.0, norm_folds.shape)
-        else:
-            empty = norm_loo == 0.0
+        empty = norm_full[None] == 0.0
         logkavg_folds = np.where(empty, 0.0, logkavg_folds)
         logk2_folds = np.where(empty, 0.0, logk2_folds)
 
         # register the FULL systematic by projecting the fold axis out
-        if is_pair:
-            h_full = [h[0][{fold_idx: sum}], h[1][{fold_idx: sum}]]
-        else:
-            h_full = h[{fold_idx: sum}]
         self.add_systematic(
             h_full,
             name,
@@ -1898,6 +1908,9 @@ class TensorWriter:
             syst_axes=syst_axes,
             **kargs,
         )
+        # A variation in the fixed data covariance has no nuisance column.
+        if add_to_data_covariance:
+            return
         # store the split logk under the resolved (full) systematic names
         folded = {name: (logkavg_folds, logkavg_full)}
         if split_pair:
@@ -1905,16 +1918,18 @@ class TensorWriter:
                 name + "SymAvg": (logkavg_folds, logkavg_full),
                 name + "SymDiff": (logk2_folds, logk2_full),
             }
-        self.dict_logkavg_folds[channel].setdefault(process, {})
-        self.dict_logk_folds_delta[channel].setdefault(process, {})
+        # Keep only the representation that write() consumes. Each additional
+        # copy would cost k * nbins * nfolded floating-point values per process.
+        storage = self.dict_logk_folds_delta if self.sparse else self.dict_logkavg_folds
+        dest = storage[channel].setdefault(process, {})
         for syst_name, (logk_f, logk_full) in folded.items():
-            self.dict_logkavg_folds[channel][process][syst_name] = logk_f.astype(
-                self.dtype
-            )
-            # delta vs the full logk (for the sparse split-logk path)
-            self.dict_logk_folds_delta[channel][process][syst_name] = (
-                logk_f - logk_full[None, :]
-            ).astype(self.dtype)
+            if self.sparse:
+                # The sparse baseline is the full variation. Store a zero
+                # delta for a shared shift, even for additive systematics.
+                if systematic_type == "normal":
+                    logk_f = logk_f * (k / (k - 1.0))
+                logk_f = logk_f - logk_full[None, :]
+            dest[syst_name] = np.asarray(logk_f, dtype=self.dtype)
         if is_asym:
             self.dict_logkhalfdiff_folds[channel].setdefault(process, {})
             self.dict_logkhalfdiff_folds[channel][process][name] = logk2_folds.astype(
@@ -2663,6 +2678,16 @@ class TensorWriter:
                 zeroed_per_proc[proc] += int(mask_bins.sum())
                 masked_idx = np.where(mask_bins)[0]
 
+                # The sparse delta must vanish too, since the full logk below
+                # becomes zero. All three caches use dense [k, nbins] arrays.
+                for cache in (
+                    self.dict_logkavg_folds,
+                    self.dict_logkhalfdiff_folds,
+                    self.dict_logk_folds_delta,
+                ):
+                    for values in cache[channel].get(proc, {}).values():
+                        values[:, mask_bins] = 0.0
+
                 for dict_logk, dict_idx in (
                     (self.dict_logkavg, self.dict_logkavg_indices),
                     (self.dict_logkhalfdiff, self.dict_logkhalfdiff_indices),
@@ -3316,6 +3341,7 @@ class TensorWriter:
             # what the split logk (hlogk_folds, hlogk_folds_delta) belong to; for
             # k > 2 they used to be the variations of the single folds
             f.attrs["mcstat_fold_logk"] = "leave_one_out"
+            f.attrs["mcstat_fold_variation_policy"] = "shared_per_bin"
             norm_folds = None
             nbytes += h5pyutils_write.writeFlatInChunks(
                 sumw2_folds, f, "hsumw2_folds", maxChunkBytes=self.chunkSize
@@ -3325,6 +3351,8 @@ class TensorWriter:
         # SPARSE split-logk: logk delta [k, nnz, nfolded] of the leave-one-out
         # samples for the folded systs + their global syst indices.
         if logk_folds_delta is not None:
+            if self.systematic_type == "normal":
+                f.attrs["mcstat_fold_additive_delta"] = "full_normalization"
             nbytes += h5pyutils_write.writeFlatInChunks(
                 logk_folds_delta, f, "hlogk_folds_delta", maxChunkBytes=self.chunkSize
             )

@@ -1,3 +1,5 @@
+import warnings
+
 import h5py
 import hist
 import numpy as np
@@ -187,11 +189,31 @@ class FitInputData:
             # jackknife de-biasing in the fitter: [k, nbinsfull, nproc] dense, or
             # in sparse mode [k, nnz] values on the sparsity pattern of self.norm.
             # hsumw2_folds: the per-fold MC-stat variances, same layout.
-            if "hnorm_folds" in f.keys():
+            split_logk = "hlogk_folds" in f or "hlogk_folds_delta" in f
+            if split_logk and "hnorm_folds" not in f:
+                raise RuntimeError("Split MC-stat variations require hnorm_folds.")
+            if "hnorm_folds" in f:
                 self.norm_folds = maketensor(f["hnorm_folds"])
-                self.mcstat_fold_k = int(
-                    f.attrs.get("mcstat_fold_k", self.norm_folds.shape[0])
-                )
+                k = int(self.norm_folds.shape[0])
+                if k < 2 or k != f.attrs.get("mcstat_fold_k", k):
+                    raise RuntimeError(
+                        f"Invalid mcstat_fold_k: expected at least two folds and "
+                        f"agreement with hnorm_folds ({k})."
+                    )
+                self.mcstat_fold_k = k
+                # Reject old files before allocating the much larger split logk.
+                if (
+                    split_logk
+                    and k > 2
+                    and f.attrs.get("mcstat_fold_logk")
+                    not in ("leave_one_out", b"leave_one_out")
+                ):
+                    raise RuntimeError(
+                        f"The input has {k} MC-stat folds with the systematic "
+                        "variations of the single folds; the jackknife needs "
+                        "those of the samples without one fold. Rewrite it with "
+                        "the current TensorWriter (inputs with 2 folds are the same)."
+                    )
                 if "hsumw2_folds" not in f.keys():
                     raise RuntimeError(
                         "The input has MC-stat fold templates but no per-fold "
@@ -199,6 +221,55 @@ class FitInputData:
                         "TensorWriter."
                     )
                 self.sumw2_folds = maketensor(f["hsumw2_folds"])
+                nominal = self.norm.values if self.sparse else self.norm
+                if (
+                    self.norm_folds.shape[1:] != nominal.shape
+                    or self.sumw2_folds.shape != self.norm_folds.shape
+                ):
+                    raise RuntimeError(
+                        "Inconsistent MC-stat nominal or variance shapes."
+                    )
+                if split_logk:
+                    if f.attrs.get("mcstat_fold_variation_policy") not in (
+                        "shared_per_bin",
+                        b"shared_per_bin",
+                    ):
+                        warnings.warn(
+                            "Legacy split MC-stat variations may share low-count or "
+                            "undefined responses for only some replicas. Regenerate "
+                            "the tensor for consistent per-bin sharing.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                    key = "hlogk_folds_delta" if self.sparse else "hlogk_folds"
+                    if key not in f or (
+                        "hlogk_folds" in f and "hlogk_folds_delta" in f
+                    ):
+                        raise RuntimeError(
+                            "Inconsistent dense/sparse split logk layout."
+                        )
+                    if self.sparse:
+                        if self.systematic_type == "normal" and f.attrs.get(
+                            "mcstat_fold_additive_delta"
+                        ) not in ("full_normalization", b"full_normalization"):
+                            raise RuntimeError(
+                                "Sparse additive split logk needs full-normalization "
+                                "deltas. Rewrite it with the current TensorWriter."
+                            )
+                        if "hmcstat_folded_syst_idx" not in f:
+                            raise RuntimeError("Missing hmcstat_folded_syst_idx.")
+                        expected = (
+                            k,
+                            nominal.shape[0],
+                            f["hmcstat_folded_syst_idx"].size,
+                        )
+                    else:
+                        expected = (k, *self.logk.shape)
+                    shape = tuple(f[key].attrs.get("original_shape", f[key].shape))
+                    if shape != expected:
+                        raise RuntimeError(
+                            f"Invalid {key} shape {shape}, expected {expected}."
+                        )
             else:
                 self.norm_folds = None
                 self.sumw2_folds = None
@@ -223,18 +294,6 @@ class FitInputData:
             else:
                 self.logk_folds_delta = None
                 self.mcstat_folded_syst_idx = None
-
-            if (
-                (self.logk_folds is not None or self.logk_folds_delta is not None)
-                and self.mcstat_fold_k > 2
-                and f.attrs.get("mcstat_fold_logk") != "leave_one_out"
-            ):
-                raise RuntimeError(
-                    f"The input has {self.mcstat_fold_k} MC-stat folds with the "
-                    "systematic variations of the single folds; the jackknife "
-                    "needs those of the samples without one fold. Rewrite it with "
-                    "the current TensorWriter (inputs with 2 folds are the same)."
-                )
 
             # compute indices for channels
             ibin = 0
