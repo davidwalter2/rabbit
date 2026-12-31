@@ -1727,31 +1727,6 @@ def main():
                 "significance alone with -t -1"
             )
 
-    # Not an incompatibility -- these converge to the same answer -- so it is a
-    # warning rather than an entry in the refusal list above, whose value is
-    # that everything in it is a hard no. But the cost is invisible from the
-    # flags and only shows up as a fit that will not finish, so it is said out
-    # loud, with the numbers, before the minimiser starts.
-    if args.nDevices > 1:
-        _hess_per_iter = []
-        if args.minimizerMethod in fitter.DENSE_HESSIAN_METHODS:
-            _hess_per_iter.append(f"--minimizerMethod {args.minimizerMethod}")
-        if args.asymImpacts and args.asymImpactsHess == "exact":
-            _hess_per_iter.append("--asymImpacts with --asymImpactsHess exact")
-        if _hess_per_iter:
-            _npar = int(ifitter.x.shape[0])
-            _nbatch = -(-_npar // max(1, ifitter.hvp_batch))
-            logger.warning(
-                f"{' and '.join(_hess_per_iter)} needs a dense Hessian on every "
-                f"iteration. Sharded that is assembled from {_npar} "
-                f"Hessian-vector products, {_nbatch} batched graph calls at "
-                f"--hvpBatch {ifitter.hvp_batch}, per iteration -- where "
-                "--minimizerMethod trust-krylov (the default) pays one HVP per "
-                "CG step. The answer is the same; the fit may look like it has "
-                "hung. Consider trust-krylov, a larger --hvpBatch, or "
-                "--asymImpactsHess hvp."
-            )
-
     # mappings for observables and parameters
     if len(args.mapping) == 0 and args.saveHists:
         # if no mapping is explicitly added and --saveHists is specified, fall back to BaseMapping
@@ -1780,6 +1755,28 @@ def main():
         )
         regularizers.append(regularizer)
     ifitter.regularizers = regularizers
+    if args.nDevices > 1:
+        from rabbit.direct_hessian import can_use_direct_hessian
+
+        if not can_use_direct_hessian(ifitter):
+            _hess_per_iter = []
+            if args.minimizerMethod in fitter.DENSE_HESSIAN_METHODS:
+                _hess_per_iter.append(f"--minimizerMethod {args.minimizerMethod}")
+            if args.asymImpacts and args.asymImpactsHess == "exact":
+                _hess_per_iter.append("--asymImpacts with --asymImpactsHess exact")
+            if _hess_per_iter:
+                _npar = int(ifitter.x.shape[0])
+                _nbatch = -(-_npar // max(1, ifitter.hvp_batch))
+                logger.warning(
+                    f"{' and '.join(_hess_per_iter)} needs a dense Hessian on every "
+                    f"iteration. Sharded that is assembled from {_npar} "
+                    f"Hessian-vector products, {_nbatch} batched graph calls at "
+                    f"--hvpBatch {ifitter.hvp_batch}, per iteration -- where "
+                    "--minimizerMethod trust-krylov (the default) pays one HVP per "
+                    "CG step. The answer is the same; the fit may look like it has "
+                    "hung. Consider trust-krylov, a larger --hvpBatch, or "
+                    "--asymImpactsHess hvp."
+                )
     ifitter.constraints = [
         ch.load_constraints(cargs[0], indata, *cargs[1:]) for cargs in args.constraints
     ]
