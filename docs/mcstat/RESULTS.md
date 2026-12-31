@@ -1727,3 +1727,174 @@ Fits to data converge with every number of folds (EDM < 1e−12), and their resu
 agree within a tenth of the shift of the de-biasing. The minimization took 21, 35
 and 58 minutes on 96, 96 and 128 CPUs for 2, 4 and 8 folds, with a peak memory of
 286 GB for 8 (dense split logk).
+
+### §9w. Review of the general delete-one jackknife, 31 December 2026
+
+The method at `07e1c68` applies to a single rabbit fitter with **k ≥ 2**
+random, equal-exposure folds. Keep all copies of a generated event in the
+same fold. The k replicas can have different realized counts. The factor
+k/(k−1) assumes each deleted fold represents the same fraction of the
+simulation. Deliberately unequal exposure needs a different estimator.
+
+#### What changed
+
+- The objective is `k L(full) − (k−1)/k Σ L(replica)`. Its coefficients sum to
+  one and remove the leading inverse-sample-size bias for a smooth estimator.
+  With a common fixed Gaussian weight and additive fold derivatives, the
+  curvature reduces exactly to the sum over distinct fold pairs. For nonlinear
+  response functions the cancellation is an expansion.
+- Use the full prediction's derivatives in the full Fisher term. Taking
+  the mean of replica log slopes introduces a leading-order bias. The
+  independent calculation below quantifies the effect.
+- Only the split component of the template variance contributes to the
+  bin-by-bin correction and the fold part of the goodness-of-fit reference.
+  In a toy with no noise left in the split, the old gamma-lite fit gave
+  normalizations (0.95411, 1.04572). The corrected fit agrees with the
+  ordinary fit (0.97, 1.02) within 10⁻⁶. Closed-form checks also cover
+  mixed signal and background bins in lite, full and dynamic modes.
+  Static lite mode approximates the split fraction using a single scale
+  for all active processes in a bin.
+- Share the relative variation across a bin if any leave-one-out sample
+  has too few effective events or an undefined multiplicative ratio.
+  This preserves the linear response in low-count bins. Regenerate older
+  split tensors for this rule. The reader rejects raw single-fold
+  systematic variations for k > 2.
+- The writer stores one representation of a split variation. Replica sums
+  use exclusive cumulative sums for k > 8. The direct covariance calculation
+  uses a weighted online mean and k−1 matrix products per process and
+  contribution for the systematic block. Dense storage and the number of
+  likelihood evaluations still grow linearly with k.
+
+#### Nonlinear Fisher check
+
+Consider a single bin where two independent Poisson categories have means μ/2 and up weights 0.75 and
+1.55. For counts a and b, the full slope is
+`J = (a+b) log[(0.75a+1.55b)/(a+b)]`, with J = 0 at zero total. Fix the
+inverse variance at 1/μ. The infinite-statistics reference is
+`μ log²(1.15)`. The table shows the relative error of the expected
+information for k = 8. The magnitude of the relative error in the last column drops by a
+factor of about four per doubling of μ.
+
+| Expected events | Ordinary | Mean replica slope in full term | Full slope in full term |
+| ---: | ---: | ---: | ---: |
+| 128 | +4.9554% | −0.7752% | −0.01324% |
+| 256 | +2.4748% | −0.3870% | −0.00332% |
+| 512 | +1.2367% | −0.1934% | −0.00083% |
+
+The sum over Poisson probabilities is deterministic. Two different replicas
+share k−2 folds and each adds one independent fold. Conditioning on the
+common counts gives the cross moment as the expected square of a conditional
+mean. The regression `test_fisher_uses_full_jacobian_for_split_logk`
+separately compares rabbit's curvature with an analytical value and the
+observed Hessian at zero residuals.
+
+#### Eight-fold Z validation
+
+The signal input was
+`261230_insitu_z_folds8/mz_dilepton_scetlib_dyturbo_CT18Z_N3p0LL_N2LO_Corr_maxFiles_m1_signal.hdf5`.
+WRemnants `scripts/rabbit/setupRabbit.py` read it through the existing
+`links_signal.hdf5` wrapper. The signal tensor has 75,064 bins including
+200 masked bins, 3,812 systematics and 2,289,151,744 split coefficients.
+After aligning systematic names, the new writer reproduced every element of
+`hnorm`, `hsumw2`, `hnorm_folds`, `hsumw2_folds`, `hlogk` and `hlogk_folds`
+from both the dd0f7fa writer and the signal-only input to the combined card.
+The old combined card emits the legacy policy warning because it predates
+the new attribute. Its signal templates passed this direct comparison.
+
+| CPU run on submit82 | Peak RSS | Wall time |
+| --- | ---: | ---: |
+| Signal writer at dd0f7fa | 66.2 GiB | 13m 19s |
+| Revised signal writer | 51.6 GiB | 11m 21s |
+| Combined fit before deferring the mask slice | 233.2 GiB | 9m 38s |
+| Combined fit with the final code | 216.9 GiB | 9m 10s |
+
+Peak writer memory fell by 22%. Timing includes shared storage and other
+workloads. The two fits each used 48 CPU threads. The combined fit used
+the existing `261230_zonly_kfold/cards/jk8/Combination.hdf5` with the
+same Z signal and shared backgrounds. The threshold on effective counts
+removed 12 signal templates from splitting. The maximum-deviation cut
+shared variations for 658 more. The latter cut uses a maximum across
+replicas, so its selection can change with k.
+
+```sh
+rabbit_fit.py "$CARD" -o "$OUT" -t -1 -v 4 --hvpBatch 128 \
+    --minimizerMethod tf-trust-exact --noChi2 --mcStatDebias kfold \
+    --mcStatFoldBound 0.5 --mcStatFoldMaxDeviation 0.05 --mcStatFoldMinKstat 30
+```
+
+The final fit had 74,864 fitted bins and 3,832 parameters. The estimated
+distance to the minimum (EDM) was 1.52 × 10⁻²³. All parameters were at their
+generating values and the saved sandwich covariance was finite and
+positive definite, with minimum eigenvalue 2.51 × 10⁻⁵. The two fitting
+runs above gave identical central values and covariance entries. Deferring
+the slice reduced the measured fit peak by 7%.
+
+After switching to the full Jacobian, the median absolute relative change
+in standard errors was 0.0028%. The largest relative change was
+0.168%. Comparing the streaming implementation with the previous
+accumulation at the same full Jacobian gave a relative Frobenius difference
+of 6.6 × 10⁻¹⁷ in the covariance.
+
+The Asimov objective is explicitly recentered at the generating point.
+This checks numerical consistency of the minimization and covariance
+pipeline. It cannot establish bias or interval coverage on fluctuated data.
+The split covariance propagates nominal fold noise with the recorded
+systematic responses held fixed. Check coverage separately for the analysis
+and repeat the stability checks when changing k or the nuisance selection.
+The objective can still have negative curvature, and the Poisson logarithm
+is singular when a replica prediction vanishes. Sparse split variations
+require symmetric systematics. The sharded fitter does not support this mode.
+
+#### Reproduction
+
+All 482 selected tests passed on a frozen copy of the reviewed code.
+The tests include dense and sparse storage, k up to 32 for sums, the
+two-half limit, combinations of ordinary likelihoods, the direct Hessian
+versus autodiff and a split-variance check on 1,000 random partitions
+for each of k = 2, 4, 8 and 16.
+
+```sh
+python3 -m pytest -q tests/test_mcstat_*.py tests/test_direct_hessian.py \
+    tests/test_sharded_direct_hessian.py tests/test_sparse_fit.py \
+    tests/test_sparse_no_systematics.py tests/test_bbstat*.py \
+    tests/test_packed_hessian.py tests/test_multi_systematic.py \
+    tests/test_norm_systematic*.py
+```
+
+The validation logs and tensors are under
+`Unfolding/rabbit_results/261231_loo_review` on Ceph. Use the existing
+`261230_zonly_kfold/setup_zonly_rb.sh` with `RB` set to the rabbit checkout,
+the signal wrapper, 8 and an output directory. The numerical Fisher check
+can be repeated with NumPy and SciPy.
+
+```python
+import numpy as np
+from scipy.signal import correlate
+from scipy.stats import poisson
+
+def pmf(count):
+    n = np.arange(int(np.ceil(count/2 + 14*np.sqrt(count/2) + 30)))
+    p = poisson.pmf(n, count/2)
+    return np.outer(p, p)
+
+def slope(shape):
+    a, b = np.indices(shape)
+    n = a + b
+    return n * np.log(np.divide(.75*a + 1.55*b, n, where=n>0, out=np.ones_like(n, float)))
+
+for mu in (128, 256, 512):
+    target = mu * np.log(1.15)**2
+    p = pmf(mu)
+    full = (p * slope(p.shape)**2).sum() / mu
+    for k in (2, 3, 4, 8, 16):
+        common, one = pmf(mu*(k-2)/k), pmf(mu/k)
+        shape = np.add(common.shape, one.shape) - 1
+        j = slope(shape) * k/(k-1)
+        def avg(f):
+            return correlate(f, one, mode="valid", method="fft")
+        square = (common * avg(j*j)).sum() / mu
+        cross = (common * avg(j)**2).sum() / mu
+        old = (k-1)*cross - (k-2)*square
+        new = k*full - (k-1)*square
+        print(mu, k, *(f"{100*(x/target-1):+.6f}" for x in (full, old, new)))
+```
