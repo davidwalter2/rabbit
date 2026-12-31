@@ -161,6 +161,9 @@ class Fitter:
             # the traced functions of the other de-biasing setting
             # (_set_mcstat_debias_suspended)
             "_mcstat_tf_standby",
+            # direct analytical Hessian builder and final-iterate Hessian cache
+            "_direct_hessian",
+            "_cached_fit_hess",
         }
     )
     valid_systematic_types = ["log_normal", "normal"]
@@ -1844,6 +1847,9 @@ class Fitter:
 
     def hess_meat(self):
         """Dense Hessian of _compute_nll_meat (batched under --hvpBatch)."""
+        dh = self._get_direct_hessian()
+        if dh is not None:
+            return dh.hessian_meat()
         return self._scalar_hessian("meat", self._compute_nll_meat)
 
     def mcstat_coverage_warnings(self):
@@ -2842,6 +2848,18 @@ class Fitter:
             terms.append(0.5 * c * q)
         return tf.add_n(terms)
 
+    def _get_direct_hessian(self):
+        """Return a DirectHessianBuilder if the current fitter state supports it."""
+        from rabbit.direct_hessian import DirectHessianBuilder, can_use_direct_hessian
+
+        if not can_use_direct_hessian(self):
+            return None
+        builder = self.__dict__.get("_direct_hessian")
+        if builder is None:
+            builder = DirectHessianBuilder(self)
+            self._direct_hessian = builder
+        return builder if builder.can_handle_current_state() else None
+
     def _fisher_core(self, hess_obj, debiased):
         """Gauss-Newton (expected-information) curvature corresponding to the
         observed-Hessian `hess_obj`:
@@ -2864,6 +2882,9 @@ class Fitter:
         No per-term [nbins, nparams] Jacobian is built (a reverse-mode jacobian
         of an [nbins] output costs one backward pass per bin, i.e. O(nbins^2)).
         """
+        dh = self._get_direct_hessian()
+        if dh is not None:
+            return tf.cast(dh.fisher(debiased=debiased), hess_obj.dtype)
         shift = self._scalar_hessian(
             f"gn_shift_{debiased}", lambda: self._gn_shift(debiased)
         )
@@ -2880,7 +2901,7 @@ class Fitter:
         sandwich meat under --covMode fisher."""
         return self._fisher_core(hess_meat, False)
 
-    def cov_twohalf_sandwich(self, A, covMode="observed"):
+    def cov_twohalf_sandwich(self, A, covMode="observed", Ainv=None):
         """Two-half / k-fold robust (sandwich) covariance Sigma = A^-1 H A^-1.
 
         Bread A = the de-biased (jackknife) curvature; meat H = the full-sample
@@ -2891,7 +2912,8 @@ class Fitter:
         in the requested mode.
         """
         H = self.mcstat_meat(covMode)
-        Ainv = tf.linalg.inv(A)
+        if Ainv is None:
+            Ainv = tf.linalg.inv(A)
         return Ainv @ tf.cast(H, Ainv.dtype) @ Ainv
 
     def mcstat_reported_cov(self, bread, cov_curv, covMode="observed"):
@@ -2906,7 +2928,7 @@ class Fitter:
             return self.cov_dataprop_sandwich(cov_curv)
         if self.mcStatDebias == "continuousM":
             return self.cov_mcstat_sandwich(bread)
-        return self.cov_twohalf_sandwich(bread, covMode=covMode)
+        return self.cov_twohalf_sandwich(bread, covMode=covMode, Ainv=cov_curv)
 
     def mcstat_postfit_covariances(self, grad, hess):
         """(edmval, bread, curvature covariance, reported covariance) at the
@@ -3093,7 +3115,19 @@ class Fitter:
         def loss(F):
             self._mcstat_fold_override = F
             try:
-                return self._compute_loss()
+                # Only the rescaled half terms depend on F; the full-sample
+                # term, priors, regularizers, external terms, and compensator
+                # have identically zero derivative with respect to F.
+                _, w_A, w_B = self.jackknife_weights
+                (n_A, beta_A), (n_B, beta_B) = self._profiled_half_terms(profile=True)
+                l = -w_A * self._compute_ln(n_A) - w_B * self._compute_ln(n_B)
+                if self.bbstat.enabled:
+                    l = (
+                        l
+                        - w_A * self._compute_lbeta(beta_A)
+                        - w_B * self._compute_lbeta(beta_B)
+                    )
+                return l
             finally:
                 self._mcstat_fold_override = None
 
@@ -3195,6 +3229,16 @@ class Fitter:
         n = int(self.x.shape[0])
         if not self._fold_debias_active():
             return tf.zeros([n, n], dtype=self.indata.dtype)
+        dh = self._get_direct_hessian()
+        if dh is not None and dh.can_handle_split_meat():
+            try:
+                B = self._at_data_sigma_points(lambda: np.asarray(dh.split_meat()))
+                return tf.constant(0.5 * (B + B.T), dtype=self.indata.dtype)
+            except tf.errors.ResourceExhaustedError:
+                logger.warning(
+                    "Direct split-contrast meat ran out of device memory; "
+                    "falling back to batched HVP assembly."
+                )
         fn = self._mcstat_split_meat_fn()
 
         def compute():
@@ -3217,8 +3261,12 @@ class Fitter:
         likelihood at the current point, in the given --covMode, plus for the
         fold methods the split-contrast meat (mcstat_split_meat). Continuous-M
         uses the analytic H = A + M instead (cov_mcstat_sandwich)."""
-        H_obs = self.hess_meat()
-        H = self.fisher_curvature_full(H_obs) if covMode == "fisher" else H_obs
+        dh = self._get_direct_hessian()
+        if covMode == "fisher" and dh is not None:
+            H = tf.cast(dh.fisher(debiased=False), self.indata.dtype)
+        else:
+            H_obs = self.hess_meat()
+            H = self.fisher_curvature_full(H_obs) if covMode == "fisher" else H_obs
         if self._fold_debias_active():
             H = H + tf.cast(self.mcstat_split_meat(), H.dtype)
         return H
@@ -3760,7 +3808,27 @@ class Fitter:
         # assembling it from HVPs (--hvpBatch) runs a Python loop.
         hess_no_bbb = None
         if self.bbstat.enabled:
-            _, _, hess_no_bbb = self.loss_val_grad_hess(profile=False)
+            nstat = (
+                self.param_model.npoi
+                + self.param_model.npou
+                + self.indata.nsystnoconstraint
+            )
+            npar = int(self.x.shape[0])
+            if nstat == 0:
+                hess_no_bbb = tf.zeros([0, 0], dtype=self.indata.dtype)
+            else:
+                dh = self._get_direct_hessian()
+                if dh is not None:
+                    hess_no_bbb = dh.hessian_stat_block(nstat, profile=False)
+                elif self.hessian_from_hvp and nstat < npar:
+                    cols = self.hessian_from_hvps(
+                        block=np.arange(nstat), profile=False
+                    )
+                    hess_no_bbb = tf.constant(
+                        cols[:nstat, :], dtype=self.indata.dtype
+                    )
+                else:
+                    _, _, hess_no_bbb = self.loss_val_grad_hess(profile=False)
         if cov is None:
             cov = self.cov
         if self.postfit_faces is not None:
@@ -3855,10 +3923,12 @@ class Fitter:
         return impacts, impacts_grouped
 
     @tf.function
-    def global_impacts_parms(self, cov=None, mcstat_extra_var=None):
-        # cov: covariance to decompose (default self.cov). For a de-biased fit
-        # pass the de-biased CURVATURE covariance so the global-impact groups
-        # (theta0 / nobs / beta0 / syst) decompose it consistently.
+    def _global_impacts_parms_graph(self, cov=None, mcstat_extra_var=None):
+        return self._global_impacts_parms_impl(
+            cov=cov, mcstat_extra_var=mcstat_extra_var
+        )
+
+    def _global_impacts_parms_impl(self, cov=None, mcstat_extra_var=None):
         if cov is None:
             cov = self.cov
         param_groupidxs = [idxs for _, idxs in self._resolved_param_impact_groups()]
@@ -3879,6 +3949,22 @@ class Fitter:
             cov,
             param_groupidxs=param_groupidxs,
             mcstat_extra_var=mcstat_extra_var,
+        )
+
+    def global_impacts_parms(self, cov=None, mcstat_extra_var=None):
+        # cov: covariance to decompose (default self.cov). For a de-biased fit
+        # pass the de-biased CURVATURE covariance so the global-impact groups
+        # (theta0 / nobs / beta0 / syst) decompose it consistently.
+        # Dense fits run eagerly: called once per fit, whereas tracing
+        # ForwardAccumulator inside @tf.function costs ~18 s on a 17k-bin WMass
+        # model for ~0.04 s of GPU work. Sparse fits stay in graph mode so
+        # CSRSparseMatrix variant handles have static shape/dtype in pfor.
+        if self.indata.sparse:
+            return self._global_impacts_parms_graph(
+                cov=cov, mcstat_extra_var=mcstat_extra_var
+            )
+        return self._global_impacts_parms_impl(
+            cov=cov, mcstat_extra_var=mcstat_extra_var
         )
 
     @tf.function
@@ -4564,7 +4650,7 @@ class Fitter:
             indices = self.indata.norm.indices
             normvalues = self.indata.norm.values[:, None]
             rnorm_init_at_norm = self.rnorm_init_at_norm
-            nbins_out = int(self.indata.norm.dense_shape[0])
+            nbins_out = self.indata.nbinsfull
             if not full and self.indata.nbinsmasked:
                 keep = indices[:, 0] < self.indata.nbins
                 indices = tf.boolean_mask(indices, keep)
@@ -5357,6 +5443,8 @@ class Fitter:
         jit = self.jit_compile
         # the kept set of the other de-biasing setting is now stale
         self._mcstat_tf_standby = None
+        self._direct_hessian = None
+        self._cached_fit_hess = None
 
         self.loss_val = tf.function(jit_compile=jit)(self._val)
         self.loss_val_grad = tf.function(jit_compile=jit)(self._val_grad)
@@ -5493,13 +5581,43 @@ class Fitter:
         _make_tf_functions)."""
         return self._batched_tf_fns[name]
 
+    def _hess_cache_tag(self, profile):
+        """Lightweight fingerprint invalidating _cached_fit_hess if state changed."""
+        return (
+            bool(profile),
+            bool(self._mcstat_debias_suspended),
+            tuple(int(i) for i in np.atleast_1d(self.frozen_indices)),
+            self.x.numpy().tobytes(),
+            self.nobs.numpy().tobytes(),
+            self.x0.numpy().tobytes(),
+            self.bbstat.beta0.numpy().tobytes() if self.bbstat.enabled else b"",
+        )
+
     def loss_val_grad_hess(self, profile=True):
         """Value, gradient and dense Hessian.
 
-        With --hvpBatch the Hessian is assembled from batches of that many
-        HVPs (see hessian_from_hvps), which bounds the memory by the batch
-        instead of the parameter count; otherwise it is one tape.jacobian.
+        When the model falls in the dense binned subset supported by
+        :mod:`rabbit.direct_hessian`, the exact Hessian is assembled on device
+        via dense BLAS contractions (~10x faster than batched HVPs and exact to
+        ~1e-12 relative). Otherwise, with --hvpBatch the Hessian is assembled
+        from batches of that many HVPs (see hessian_from_hvps), which bounds
+        the memory by the batch instead of the parameter count; without
+        --hvpBatch it is one tape.jacobian.
         """
+        cached = self.__dict__.get("_cached_fit_hess")
+        if cached is not None:
+            tag, val_c, grad_c, hess_c = cached
+            if tag == self._hess_cache_tag(profile):
+                self._cached_fit_hess = None
+                return val_c, grad_c, hess_c
+            self._cached_fit_hess = None
+
+        dh = self._get_direct_hessian()
+        if dh is not None:
+            val, grad = self._loss_val_grad_profile(profile=profile)
+            hess = dh.hessian(profile=profile)
+            return val, grad, hess
+
         if not self.hessian_from_hvp:
             return self._loss_val_grad_hess_jacobian(profile=profile)
         val, grad = self._loss_val_grad_profile(profile=profile)
@@ -6368,6 +6486,23 @@ class Fitter:
                 else:
                     xval = floating.embed(res["x"])
                     self.minimizer_result = floating.embed_result(res)
+                    # Reuse the final dense Hessian from tf-trust-exact when
+                    # unpreconditioned and no parameters are frozen (same
+                    # physical coordinates as postfit loss_val_grad_hess).
+                    final_hs = res.pop("_final_hess_state", None)
+                    if (
+                        final_hs is not None
+                        and not pc_cell[0].enabled
+                        and floating.idx is None
+                    ):
+                        hx, hval, hgrad, hmat = final_hs
+                        self.x.assign(pc_cell[0].to_physical(hx))
+                        self._cached_fit_hess = (
+                            self._hess_cache_tag(profile=True),
+                            tf.constant(hval, dtype=self.indata.dtype),
+                            hgrad,
+                            hmat,
+                        )
                     logger.debug(res)
 
                 callback = merge_callbacks(callback, cb)
@@ -6569,8 +6704,25 @@ class Fitter:
                 "MC-stat de-biasing: minimizing the ordinary likelihood first and "
                 "starting the de-biased fit from its minimum"
             )
-            with self._ordinary_likelihood():
-                self._minimize(warm_start=warm_start)
+            saved_gtol = self.minimizer_gtol
+            if self.minimizer_method in (
+                "tf-trust-exact",
+                "tf-trust-krylov",
+                "tf-trust-ncg",
+                "trust-exact",
+                "trust-krylov",
+                "trust-ncg",
+                "BFGS",
+                "L-BFGS-B",
+            ):
+                self.minimizer_gtol = max(
+                    0.0 if saved_gtol is None else float(saved_gtol), 1e-3
+                )
+            try:
+                with self._ordinary_likelihood():
+                    self._minimize(warm_start=warm_start)
+            finally:
+                self.minimizer_gtol = saved_gtol
             logger.debug(f"ordinary-likelihood minimum (warm start): {self.x.numpy()}")
         return self._minimize(warm_start=warm_start)
 
