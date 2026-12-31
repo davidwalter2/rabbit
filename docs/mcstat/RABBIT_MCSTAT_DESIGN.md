@@ -280,6 +280,27 @@ folded.
   one batched contraction, dense or sparse.
 - k-fold averaging: the complete pairwise U-statistic over all `k` folds in
   `--covMode fisher` (§2b), which averages over every fold pair in `O(k)`.
+- Bounded fold deviations (`--mcStatFoldBound κ`, default 0.5; `log_normal` split
+  logk). Per (fold, bin, process) the fold exponent `E_f = Σ_s logk_f,s θ_s` is
+  replaced by `E + κ tanh((E_f − E)/κ)` about the full-sample `E = Σ_s logk_s θ_s`.
+  The jackknife combination is a bias correction to second order in the fold
+  deviations `x = E_f − E`: for two equal halves deviating by `±x` the expectation
+  term of a template is `N e^E [2 − cosh x] = N e^E [1 − x²/2 − x⁴/24 − …]`, the
+  noise-floor subtraction being the `x²` term. The higher orders, the exponential
+  extrapolation of one fold's fluctuation, make it negative at `|x| = acosh 2` and
+  unbounded beyond. A template of a few MC events with large weights in one fold
+  gets there at `|θ| ~ 1`, and coherently many nuisances sharing one fold's
+  fluctuation at small `θ` each, and the minimizer runs away (W-mass fit,
+  `recoil_stat` on Z→ττ and W→τν templates of a few MC events). Bounded, a fold
+  stays within `e^{±κ}` of the full template and the expectation term is at least
+  `(k/2a)[k/b − e^κ] N e^E`, positive for `κ < log(k/b)` (`log 2` for even `k`):
+  the objective is bounded below like an ordinary Poisson likelihood. Value,
+  gradient and curvature at `x = 0` are unchanged and the change at small `x` is
+  `O(x³/κ²)`; at the ordinary minimum of that fit `|x| ≤ 0.11` everywhere (99.99%
+  of the templates below 0.024). The local slope of the fold exponent,
+  `logk + sech²(x/κ)(logk_f − logk)`, goes over from the fold's own logk at
+  `|x| ≪ κ` to the shared one at `|x| ≫ κ`, per template (all its systematics
+  together). The additive `normal` form is not bounded.
 
 This needs **no `nparams²` moment** — only first-moment fold templates,
 `O(k·nparams·nbins)`.

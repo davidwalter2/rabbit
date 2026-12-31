@@ -769,6 +769,21 @@ def common_parser():
         "docs/mcstat/RESULTS.md §7d, §9p). Default 'sandwich'.",
     )
     parser.add_argument(
+        "--mcStatFoldBound",
+        default=0.5,
+        type=float,
+        help="--mcStatDebias kfold with per-fold systematic variations (split logk, "
+        "log_normal systematics): bound kappa on the deviation x of each fold's "
+        "exponent from the full-sample one, per (fold, bin, process), as "
+        "x -> kappa tanh(x / kappa). The jackknife objective, a bias correction "
+        "valid for small x, is otherwise unbounded below where a fold template "
+        "outgrows the full one (a few MC events with large weights in one fold); "
+        "with kappa < log 2 it is bounded. Value, gradient and curvature at the "
+        "nominal point are unchanged, and at x << kappa the change is of order "
+        "x^3 / kappa^2 (docs/mcstat/RABBIT_MCSTAT_DESIGN.md §2a). 0 disables it. "
+        "Default 0.5.",
+    )
+    parser.add_argument(
         "--covMode",
         default="observed",
         choices=["observed", "fisher"],

@@ -330,6 +330,13 @@ class Fitter:
         # init_fit_parms below and docs/mcstat/RABBIT_MCSTAT_DESIGN.md)
         self.mcStatDebias = getattr(options, "mcStatDebias", "none")
         self.mcStatDebiasCov = getattr(options, "mcStatDebiasCov", "sandwich")
+        # bound on a fold's exponent deviation with split logk, see
+        # _bound_fold_deviation; 0 disables it
+        self.mcstat_fold_bound = float(getattr(options, "mcStatFoldBound", 0.5) or 0.0)
+        if self.mcstat_fold_bound < 0.0:
+            raise ValueError(
+                f"--mcStatFoldBound must be >= 0, got {self.mcstat_fold_bound}"
+            )
         self.covMode = getattr(options, "covMode", "observed")
         # the --covMode asked for; set_mcstat_asimov switches self.covMode to
         # fisher for an Asimov dataset of a de-biased fit
@@ -1990,6 +1997,28 @@ class Fitter:
             self._mcstat_empty_half_bins = np.asarray(
                 tf.reduce_any(tot[:, :nb] == 0.0, axis=0)
             )
+        split = self.logk_folds is not None or self.logk_folds_delta is not None
+        if split and self.indata.systematic_type == "log_normal":
+            # the bounded jackknife expectation term is at least
+            # (k/2a) [k/b - e^kappa] N e^E, see _bound_fold_deviation
+            kappa_max = float(np.log(k / b))
+            if self.mcstat_fold_bound <= 0.0:
+                logger.warning(
+                    "k-fold de-biasing with split logk and --mcStatFoldBound 0: the "
+                    "objective is unbounded below wherever a fold's variation "
+                    "outgrows the full-sample one"
+                )
+            elif self.mcstat_fold_bound >= kappa_max:
+                logger.warning(
+                    f"--mcStatFoldBound {self.mcstat_fold_bound} >= log(k/b) = "
+                    f"{kappa_max:.3f} for k = {k}: the split-logk objective is not "
+                    "guaranteed to be bounded below"
+                )
+            else:
+                logger.info(
+                    "k-fold de-biasing with split logk: fold exponent deviations "
+                    f"bounded at {self.mcstat_fold_bound} (--mcStatFoldBound)"
+                )
         # L_cf = w_full L_full - w_A L_A - w_B L_B. With raw half sums S_A, S_B
         # (J_full = S_A + S_B, J_A = k/a S_A, J_B = k/b S_B) these are the unique
         # weights whose Gauss-Newton Hessian is the pure cross term
@@ -2037,6 +2066,29 @@ class Fitter:
             ]
         )
 
+    def _bound_fold_deviation(self, x):
+        """kappa tanh(x / kappa) of the deviation x of a fold's exponent from the
+        full-sample one with split logk, per (fold, bin, process); x itself
+        without --mcStatFoldBound.
+
+        The jackknife objective is a bias correction to second order in the fold
+        deviations: for two equal halves deviating by +-x its expectation term is
+        N e^E [2 - cosh x] = N e^E [1 - x^2/2 - x^4/24 - ...], the x^2 term being
+        the noise-floor subtraction. The higher orders, the exponential
+        extrapolation of one fold's fluctuation, make it negative at |x| = acosh 2
+        and unbounded beyond, which a template of a few MC events with large
+        weights in one fold reaches at |theta| ~ 1. Bounded, a fold stays within
+        e^(+-kappa) of the full template, and for any k the expectation term is at
+        least (k/2a) [k/b - e^kappa] N e^E (a = k//2, b = k - a), positive for
+        kappa < log(k/b) (log 2 for even k). Value, gradient and curvature at
+        x = 0 are unchanged; at small x the change is O(x^3 / kappa^2).
+        (docs/mcstat/RABBIT_MCSTAT_DESIGN.md §2a)
+        """
+        kappa = self.mcstat_fold_bound
+        if kappa <= 0.0:
+            return x
+        return kappa * tf.math.tanh(x / kappa)
+
     def _compute_fold_yields(self, halves=False, full=False, return_norm=False):
         """Predicted yields of the MC-stat folds, without bin-by-bin stat.
 
@@ -2049,7 +2101,9 @@ class Fitter:
         fold: the multiplicative (log_normal) factor unchanged, the additive
         (normal) variation split evenly -- 1/k per raw fold, so the folds sum to
         the full prediction, and the full variation for a rescaled half. Folded
-        systematics (split logk) use each fold's own variation.
+        systematics (split logk) use each fold's own variation; with log_normal
+        systematics the deviation of a fold's exponent from the full-sample one
+        is bounded (_bound_fold_deviation).
 
         All folds are evaluated in one batched contraction, so the graph does not
         grow with k.
@@ -2103,8 +2157,8 @@ class Fitter:
             if log_normal:
                 if self.logk_folds_delta is not None:
                     theta_folded = tf.gather(theta, self.mcstat_folded_syst_idx)
-                    logsnorm = logsnorm + tf.einsum(
-                        "knj,j->kn", self.logk_folds_delta, theta_folded
+                    logsnorm = logsnorm + self._bound_fold_deviation(
+                        tf.einsum("knj,j->kn", self.logk_folds_delta, theta_folded)
                     )
                 vals = norm * rnorm * tf.exp(logsnorm)
             else:
@@ -2140,6 +2194,15 @@ class Fitter:
             logk = self.logk_folds[:, :nbins]
             mlogk = tf.reshape(logk, [k * nbins * nproc, -1])
             logsnorm = tf.reshape(tf.matmul(mlogk, mthetaalpha), [k, nbins, nproc])
+            if log_normal and self.mcstat_fold_bound > 0.0:
+                # each fold's deviation from the full-sample exponent, bounded
+                mlogk_full = tf.reshape(self.logk[:nbins], [nbins * nproc, -1])
+                logsnorm_full = tf.reshape(
+                    tf.matmul(mlogk_full, mthetaalpha), [1, nbins, nproc]
+                )
+                logsnorm = logsnorm_full + self._bound_fold_deviation(
+                    logsnorm - logsnorm_full
+                )
             add_scale = 1.0
         else:
             mlogk = tf.reshape(self.logk[:nbins], [nbins * nproc, -1])

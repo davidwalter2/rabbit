@@ -982,3 +982,115 @@ def test_split_meat_stays_finite_for_odd_k_unbalanced_folds(bbb, tmp_path):
     assert np.all(np.isfinite(B))
     S = np.asarray(f.mcstat_postfit_covariances(*f.loss_val_grad_hess()[1:])[3])
     assert np.all(np.isfinite(S))
+
+
+# ---------------------------------------------------------------------------
+# bounded fold deviations (--mcStatFoldBound)
+# ---------------------------------------------------------------------------
+
+
+def _fold_fitter(fn, tmp_path, *extra):
+    """The Fitter `rabbit_fit.py fn -t 0 --mcStatDebias kfold *extra` builds, at
+    its default point with the data set (not minimized)."""
+    options = (
+        _driver()
+        .make_parser()
+        .parse_args(
+            [str(fn), "-o", str(tmp_path), "-t", "0", "--mcStatDebias", "kfold"]
+            + list(extra)
+        )
+    )
+    indata = inputdata.FitInputData(str(fn), None)
+    pm = ph.load_models([["Mu"]], indata, **vars(options))
+    f = fitter.Fitter(indata, pm, options, do_blinding=False)
+    f.defaultassign()
+    f.set_nobs(indata.data_obs)
+    return f
+
+
+def _set_param(f, name, value):
+    names = [p.decode() if isinstance(p, bytes) else str(p) for p in f.parms]
+    x = f.x.numpy()
+    x[names.index(name)] = value
+    f.x.assign(x)
+
+
+def make_one_fold_variation_toy(path, k=2, sparse=False):
+    """A process 'sig' of ~100 unit-weight MC events per bin and fold, with a
+    folded systematic 'onefold' that varies fold 0 only (+50%), as a variation
+    carried by a few events of one fold would: its fold logk differ by log 1.5
+    in every bin. Asimov data = the nominal. Returns the filename."""
+    nb = 5
+    folds = np.random.default_rng(3).poisson(100.0, size=(k, nb)).astype(float)
+    up = folds.copy()
+    up[0] *= 1.5
+    ax = hist.axis.Regular(nb, 0.0, 1.0, name="x")
+    tw = TensorWriter(sparse=sparse)
+    tw.add_channel([ax], "ch0")
+    tw.add_data(_hist1d(ax, folds.sum(0)), "ch0")
+    tw.add_process(_fold_hist(ax, folds), "sig", "ch0", signal=True, fold_axis="mcfold")
+    tw.add_systematic(_fold_hist(ax, up), "onefold", "sig", "ch0", fold_axis="mcfold")
+    return _write(tw, path, f"onefold_k{k}_{'sp' if sparse else 'de'}.hdf5")
+
+
+@pytest.mark.parametrize("sparse", [False, True], ids=["dense", "sparse"])
+def test_fold_bound_leaves_the_nominal_point_unchanged(sparse, tmp_path):
+    """x -> kappa tanh(x / kappa) has value 0, slope 1 and curvature 0 at x = 0:
+    the de-biased loss, gradient and Hessian at the nominal point (where every
+    fold deviation x vanishes) are those of the unbounded objective, i.e. the
+    noise-floor subtraction is untouched."""
+    fn = make_folded_syst_toy(tmp_path, k=2, sparse=sparse, split=True)
+    got = _fold_fitter(fn, tmp_path, "--mcStatFoldBound", "0.5").loss_val_grad_hess()
+    ref = _fold_fitter(fn, tmp_path, "--mcStatFoldBound", "0").loss_val_grad_hess()
+    for g, r in zip(got, ref):
+        np.testing.assert_allclose(np.asarray(g), np.asarray(r), rtol=1e-12, atol=1e-9)
+
+
+def test_fold_bound_keeps_each_fold_near_the_full_template(tmp_path):
+    """Far along the systematic each fold's template stays within e^(+-kappa) of
+    the full-sample variation (fold prediction / fold nominal against full
+    prediction / full nominal); unbounded, fold 0 runs ahead by e^(x)."""
+    fn = make_one_fold_variation_toy(tmp_path)
+    kappa = 0.5
+    for bound, inside in ((kappa, True), (0.0, False)):
+        f = _fold_fitter(fn, tmp_path, "--mcStatFoldBound", str(bound))
+        _set_param(f, "onefold", 30.0)
+        _, norm_full = f._compute_yields_noBBB(full=False, compute_norm=True)
+        _, norm_folds = f._compute_fold_yields(halves=False, return_norm=True)
+        nominal_folds = np.asarray(f.indata.norm_folds)[:, : f.indata.nbins]
+        nominal = np.asarray(f.indata.norm)[: f.indata.nbins]
+        ratio = (np.asarray(norm_folds) / nominal_folds) / (
+            np.asarray(norm_full) / nominal
+        )[None]
+        within = np.all(np.abs(np.log(ratio)) <= kappa * (1 + 1e-9))
+        assert within == inside, (bound, np.log(ratio).min(), np.log(ratio).max())
+
+
+def test_fold_bound_keeps_the_objective_bounded(tmp_path):
+    """The one-fold variation drives the unbounded jackknife objective to -inf
+    along the systematic (the half that carries it outgrows the full template:
+    turnover at theta ~ 8 here); bounded it rises like an ordinary likelihood."""
+    fn = make_one_fold_variation_toy(tmp_path)
+    for bound in (0.5, 0.0):
+        f = _fold_fitter(
+            fn, tmp_path, "--mcStatFoldBound", str(bound), "--noBinByBinStat"
+        )
+        losses = []
+        for theta in (0.0, 10.0, 30.0):
+            _set_param(f, "onefold", theta)
+            losses.append(float(f.loss_val_grad()[0]))
+        if bound > 0:
+            assert losses[0] < losses[1] < losses[2], losses
+        else:
+            assert losses[2] < losses[0] - 1e6, losses
+
+
+def test_fold_bound_dense_equals_sparse(tmp_path):
+    """The bound acts on the dense per-fold logk and on the sparse per-fold delta
+    alike: the same fold predictions where it is active."""
+    preds = []
+    for sparse in (False, True):
+        f = _fold_fitter(make_one_fold_variation_toy(tmp_path, sparse=sparse), tmp_path)
+        _set_param(f, "onefold", 30.0)
+        preds.append(np.asarray(f._compute_fold_yields(halves=False)))
+    np.testing.assert_allclose(preds[1], preds[0], rtol=1e-10)
