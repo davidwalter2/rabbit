@@ -565,8 +565,10 @@ def plotImpacts(
         if pullrange is None:
             # Round up to nearest 0.5, add 1.1 for display
             pullrange = 0.5 * np.ceil(max_pull) + 1.1
-        # Keep it a factor of 0.5, but no bigger than 1
+        # Avoid overlapping tick labels when displaying pulls far beyond 1 sigma.
         spacing = min(1, np.ceil(pullrange) / 2.0)
+        if pullrange >= 5:
+            spacing = np.ceil(pullrange / 3.0)
         if spacing > 0.5 * pullrange:  # make sure to have at least two ticks
             spacing /= 2.0
         xaxis_title = "Nuisance parameter"
