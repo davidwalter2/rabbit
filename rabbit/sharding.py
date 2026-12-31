@@ -224,6 +224,10 @@ class ShardIndataView:
         self.nbins = nb
         self.nbinsfull = nb
         self.nbinsmasked = 0
+        response = getattr(indata, "measured_response", None)
+        self.measured_response = (
+            response.shard(self.start, self.stop, device) if response else None
+        )
         self.nproc = indata.nproc
         self.nsyst = indata.nsyst
         self.symmetric_tensor = indata.symmetric_tensor
@@ -494,6 +498,9 @@ class MultiDeviceFitter(Fitter):
                 shard.rnorm_init = (
                     None if rnorm_init_shard is None else tf.identity(rnorm_init_shard)
                 )
+                shard.response_scales = {
+                    p: shard.rnorm_init[:, p : p + 1] for p in self.response_scales
+                }
                 shard.nobs = tf.Variable(
                     tf.zeros([b - a], dtype=self.indata.dtype),
                     trainable=False,

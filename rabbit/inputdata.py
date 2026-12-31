@@ -168,6 +168,11 @@ class FitInputData:
                 )
 
             self.systematic_type = self.metadata.get("systematic_type", "log_normal")
+            self.measured_response = None
+            if "hmeasured_response" in f:
+                from rabbit.measured_response import MeasuredResponse
+
+                self.measured_response = MeasuredResponse(f["hmeasured_response"], self)
 
             if "hsumw2" in f.keys():
                 self.sumw = maketensor(f["hsumw"])

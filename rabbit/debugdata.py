@@ -9,6 +9,11 @@ class FitDebugData:
         if indata.sparse:
             raise NotImplementedError("sparse mode is not supported yet")
 
+        if getattr(indata, "measured_response", None):
+            raise NotImplementedError(
+                "FitDebugData cannot represent measured responses as independent templates"
+            )
+
         self.indata = indata
 
         self.axis_procs = self.indata.axis_procs

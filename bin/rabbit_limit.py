@@ -355,6 +355,10 @@ def _check_empty_bin_independence(fit, pinned, support, nonnegative, tested, map
             raise ValueError(
                 f"Cannot certify empty-bin independence for {names[idx]} with fold-specific systematics"
             )
+        if getattr(fit.indata, "measured_response", None):
+            raise ValueError(
+                f"Cannot certify empty-bin independence for {names[idx]} with measured responses"
+            )
         local_bins = np.zeros(fit.indata.nbins, dtype=bool)
         local_bins[support[idx]] = True
         local = _bin_nuisances(fit, local_bins)

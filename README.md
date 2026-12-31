@@ -397,3 +397,39 @@ In case rabbit is included as a submodule, use instead:
 ```
 git config --local include.path "$(git rev-parse --show-superproject-working-tree)/.gitconfig"
 ```
+
+## Measured responses
+
+A card can attach a common exposure and mixed response derivatives to its
+measured bins. Masked generator observables stay in their original units.
+Use the optional HDF5 group `hmeasured_response` with the following fields.
+
+* Set the attributes `exposure_parameter` (a booked nuisance name) and
+  `exposure_up` (a finite factor greater than one) together. The multiplier
+  is `exposure_up ** theta[exposure_parameter]` for **every** measured
+  process, including backgrounds. Book a pure exposure with
+  `TensorWriter.book_systematic` and omit any duplicate luminosity variation.
+  A data-driven component needs a free normalization if it is to absorb this
+  change. An exposure-only card needs no process subgroups.
+* For an asymmetric `normal` card, each optional process subgroup has two
+  nonempty vectors of distinct nuisance names, `linear` and `shape`. Store
+  `derivatives` in measured-bin order with shape
+  `(nbins, len(linear), 2 * len(shape))`. Preserve both name orders.
+  The last axis contains all half-differences of the up and down shifts
+  followed by all half-sums, as in the additive template interpolation.
+  Rabbit contracts each row with the outer product of the linear parameters
+  and `[theta_shape, theta_shape * alpha(theta_shape)]`.
+* The product adds an absolute yield shift before the exposure multiplier.
+  It carries the same reference parameter-model normalization as additive
+  templates. In leave-one-out calculations its full-sample value is shared
+  by all replicas, including when ordinary variations are split by fold.
+
+For dense `normal` cards, `allow_negative_expectation=True` keeps derivatives
+of signed masked moments with zero nominal value. Use
+`allow_empty_bin_migrations=True` to keep migrations into empty process bins
+in measured channels as well. Sparse storage requires nominal support for
+ordinary derivatives, and log-normal variations are multiplicative.
+
+Response fits use automatic differentiation. The direct Hessian and the
+automatic linear fit shortcut are disabled. Input debug plots and card merges
+that rely on separate one-parameter templates cannot represent these cards.

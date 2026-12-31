@@ -304,7 +304,12 @@ def make_plot(
     binwnorm=1.0,
     counts=True,
     dataCovariance=False,
+    panel_axis=None,
 ):
+    """Draw a histogram, optionally into a caller-owned single-panel figure.
+
+    With panel_axis the caller controls axis decoration, legends, and export.
+    """
     ratio = not args.noLowerPanel and h_data is not None
     diff = not args.noLowerPanel and args.diff and h_data is not None
     data = not args.noData and h_data is not None
@@ -431,7 +436,11 @@ def make_plot(
             f"Did not find uncertainties in {fittype} hist. Make sure you run rabbit_fit with --computeHistErrors!"
         )
 
-    if ratio or diff:
+    if panel_axis is not None:
+        if ratio or diff:
+            raise ValueError("A caller-owned axis requires --noLowerPanel")
+        ax1 = panel_axis
+    elif ratio or diff:
         if args.ratioToData:
             rlabel = r"Pred\ "
             if diff:
@@ -756,6 +765,9 @@ def make_plot(
                 )
             )
             extra_labels_upper.append(pred_label)
+
+    if panel_axis is not None:
+        return
 
     if args.ylim is None and binwnorm is None:
         max_y = np.max(h_inclusive.values() + h_inclusive.variances() ** 0.5)

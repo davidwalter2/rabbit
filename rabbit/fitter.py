@@ -932,9 +932,15 @@ class Fitter:
             and self.param_model.is_linear
             and self.indata.symmetric_tensor
             and self.indata.systematic_type == "normal"
+            and not getattr(self.indata, "measured_response", None)
             and self.bbstat.is_linear
             and not self.unbinned_terms
         )
+        if self.force_linear and getattr(self.indata, "measured_response", None):
+            logger.warning(
+                "--forceLinear approximates the nonlinear measured response "
+                "by a single Gaussian step around the current point."
+            )
         if self.force_linear and self.unbinned_terms:
             logger.warning(
                 "--forceLinear with unbinned likelihood terms: the unbinned "
@@ -1917,6 +1923,8 @@ class Fitter:
         """
         if self.mcstat_M is None:
             return True
+        if getattr(self.indata, "measured_response", None):
+            return False
         if not self.chisqFit:
             return False  # Poisson/other: curvature is theta-dependent
         npoi = self.param_model.npoi
@@ -2822,16 +2830,16 @@ class Fitter:
             )
             if not full:
                 nexp = nexp[:, : self.indata.nbins]
-            if not return_norm:
-                return nexp
-            shape = [nbinsfull, self.indata.nproc]
-            # Scatter all replicas as a trailing dimension in one kernel.
-            normcentral = tf.transpose(
-                tf.scatter_nd(idx, tf.transpose(vals), [*shape, k]), [2, 0, 1]
-            )
-            if not full:
-                normcentral = normcentral[:, : self.indata.nbins]
-            return nexp, normcentral
+            normcentral = None
+            if return_norm:
+                # Scatter all replicas as a trailing dimension in one kernel.
+                shape = [nbinsfull, self.indata.nproc, k]
+                normcentral = tf.transpose(
+                    tf.scatter_nd(idx, tf.transpose(vals), shape), [2, 0, 1]
+                )
+                if not full:
+                    normcentral = normcentral[:, : self.indata.nbins]
+            return self._finish_replica_yields(theta, mthetaalpha, nexp, normcentral)
 
         rnorm = self.param_model.compute(all_params, full)
         if full or self.indata.nbinsmasked == 0:
@@ -2882,9 +2890,30 @@ class Fitter:
             if self.rnorm_init is not None:
                 logsnorm = logsnorm * self.rnorm_init[:nbins]
             normcentral = norm * rnorm + add_scale * logsnorm
-        if return_norm:
-            return tf.reduce_sum(normcentral, axis=-1), normcentral
-        return tf.reduce_sum(normcentral, axis=-1)
+        return self._finish_replica_yields(
+            theta,
+            mthetaalpha,
+            tf.reduce_sum(normcentral, axis=-1),
+            normcentral if return_norm else None,
+        )
+
+    def _finish_replica_yields(self, theta, interpolation, total, detail):
+        response = getattr(self.indata, "measured_response", None)
+        if response is not None:
+            # Each leave-one-out prediction is at full normalization. The
+            # response derivatives are shared, even with split logk. Evaluate
+            # them once and broadcast over the trailing replica dimension.
+            total, detail = response.apply(
+                theta[:, None],
+                interpolation,
+                tf.transpose(total),
+                tf.transpose(detail, [1, 2, 0]) if detail is not None else None,
+                self.response_scales,
+            )
+            total = tf.transpose(total)
+            if detail is not None:
+                detail = tf.transpose(detail, [2, 0, 1])
+        return total if detail is None else (total, detail)
 
     def _profiled_replica_terms(self, profile=True):
         """[(n_r, beta_r)] for the k leave-one-out replicas, each with its own
@@ -4903,6 +4932,7 @@ class Fitter:
         # multiplicative form already carries the param-model scaling
         self.rnorm_init = None
         self.rnorm_init_at_norm = None
+        self.response_scales = {}
 
         self.logk = self.indata.logk
         if self.indata.sparse:
@@ -4945,6 +4975,14 @@ class Fitter:
                 rnorm_init, [self.indata.nbinsfull, self.indata.nproc]
             )
 
+            # Mixed derivatives use the same reference normalization as
+            # additive logk. Keep only affected columns for sparse fits.
+            response = getattr(self.indata, "measured_response", None)
+            if response:
+                self.response_scales = {
+                    p: rnorm_init[: response.nbins, p : p + 1]
+                    for p in response.products
+                }
             if self.indata.sparse:
                 # The CSR contraction returns one value per non-zero of norm, so
                 # the factor is gathered onto the same [norm_nnz] layout. This is
@@ -5113,6 +5151,14 @@ class Fitter:
 
             nexpcentral = tf.reduce_sum(normcentral, axis=1)
 
+        if getattr(self.indata, "measured_response", None):
+            nexpcentral, normcentral = self.indata.measured_response.apply(
+                theta,
+                mthetaalpha,
+                nexpcentral,
+                normcentral if compute_norm else None,
+                self.response_scales,
+            )
         return nexpcentral, normcentral
 
     def _compute_yields_with_beta(self, profile=True, compute_norm=False, full=True):

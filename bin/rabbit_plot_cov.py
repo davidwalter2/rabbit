@@ -6,10 +6,10 @@ import hist
 import matplotlib.pyplot as plt
 import mplhep as hep
 import numpy as np
-import seaborn as sns
 
 import rabbit.io_tools
 from rabbit import parsing
+from rabbit.covariance_plot import draw_matrix
 
 from wums import boostHistHelpers as hh  # isort: skip
 from wums import logging, output_tools, plot_tools  # isort: skip
@@ -77,39 +77,14 @@ def plot_matrix(
     suffix=None,
     ticklabels=None,
 ):
-    opts = dict()
-
-    if not isinstance(matrix, np.ndarray):
-        matrix = matrix.values()
-
-    if len(matrix.shape) > 2:
-        flat = np.prod(matrix.shape[: len(matrix.shape) // 2])
-        matrix = matrix.reshape((flat, flat))
-
-    if args.correlation:
-        std_dev = np.sqrt(np.diag(matrix))
-        matrix = matrix / np.outer(std_dev, std_dev)
-        opts.update(dict(vmin=-1, vmax=1))
-
-    if ticklabels is not None:
-        opts.update(
-            dict(
-                xticklabels=ticklabels,
-                yticklabels=ticklabels,
-            )
-        )
-
     fig, ax = plt.subplots(figsize=(8, 6))
-    sns.heatmap(
+    draw_matrix(
+        ax,
         matrix,
+        correlation=args.correlation,
+        ticklabels=ticklabels,
         cmap=cmap,
-        annot=args.showNumbers,
-        fmt=".2g",
-        square=True,
-        cbar=True,
-        linewidths=0.5,
-        ax=ax,
-        **opts,
+        annotate=args.showNumbers,
     )
     if ticklabels is None:
         xlabel = plot_tools.get_axis_label(config, axes_names, args.xlabel, is_bin=True)

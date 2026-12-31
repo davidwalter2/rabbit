@@ -49,13 +49,18 @@ def asymmetric_nuisance_mask(indata, atol=0.0):
         nz_systs = np.unique(syst_col[halfdiff_entries]) - nsyst
         mask = np.zeros(nsyst, dtype=bool)
         mask[nz_systs] = True
-        return mask
+    else:
+        # Dense layout: [nbinsfull, nproc, 2, nsyst].
+        halfdiff = indata.logk[..., 1, :].numpy()
+        mask = np.any(np.abs(halfdiff) > atol, axis=(0, 1))
 
-    # Dense layout: logk has shape [nbinsfull, nproc, 2, nsyst] when asymmetric;
-    # axis -2 is [logkavg, logkhalfdiff]. Reduce over (bin, proc) for halfdiff.
-    halfdiff = indata.logk[..., 1, :].numpy()
-    axes = tuple(range(halfdiff.ndim - 1))
-    return np.any(np.abs(halfdiff) > atol, axis=axes)
+    response = getattr(indata, "measured_response", None)
+    if response:
+        for _, cols, matrix in response.products.values():
+            nshape = len(cols) // 2
+            halfdiff = matrix.numpy().reshape(-1, 2, nshape)[:, 1]
+            mask[cols[:nshape]] |= np.any(np.abs(halfdiff) > atol, axis=0)
+    return mask
 
 
 def _scan_interval(fitter, target, nll_min, q, scan_kwargs):

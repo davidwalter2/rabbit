@@ -28,8 +28,14 @@ class TensorWriter:
         zero_syst_low_neff=0.0,
         zero_syst_low_neff_procs=None,
         mcstat_fold_min_kstat=3.0,
+        allow_empty_bin_migrations=False,
     ):
         self.allow_negative_expectation = allow_negative_expectation
+        if allow_empty_bin_migrations and (sparse or systematic_type != "normal"):
+            raise ValueError(
+                "Additive migrations into empty bins require dense normal systematics"
+            )
+        self.allow_empty_bin_migrations = allow_empty_bin_migrations
 
         self.systematic_type = systematic_type
 
@@ -1371,7 +1377,7 @@ class TensorWriter:
                 chan_flat = np.ravel_multi_index(chan_no_flow_multi, keep_no_flow)
             multi = None  # free the per-axis arrays; we no longer need them
 
-            # ---- Step 5: look up norm at chan_flat; drop where norm == 0 ----
+            # ---- Step 5: enforce the same nominal support as book_logk ----
             if norm_is_sparse:
                 norm_indices_arr = np.asarray(norm.indices, dtype=np.int64)
                 norm_data_arr = np.asarray(norm.data, dtype=np.float64)
@@ -1389,7 +1395,10 @@ class TensorWriter:
                 norm_arr = np.asarray(norm, dtype=np.float64)
                 norm_at_pos = norm_arr[chan_flat]
                 nonzero_norm = norm_at_pos != 0.0
-                if not nonzero_norm.all():
+                if (
+                    not self._keep_empty_bin_variations(channel)
+                    and not nonzero_norm.all()
+                ):
                     chan_flat = chan_flat[nonzero_norm]
                     delta_vals = delta_vals[nonzero_norm]
                     syst_linear = syst_linear[nonzero_norm]
@@ -1890,9 +1899,10 @@ class TensorWriter:
                 logk2_folds = np.where(
                     shared, shared_scale * logk2_full[None, :], logk2_folds
                 )
-        empty = norm_full[None] == 0.0
-        logkavg_folds = np.where(empty, 0.0, logkavg_folds)
-        logk2_folds = np.where(empty, 0.0, logk2_folds)
+        if not self._keep_empty_bin_variations(channel):
+            empty = norm_full[None] == 0.0
+            logkavg_folds = np.where(empty, 0.0, logkavg_folds)
+            logk2_folds = np.where(empty, 0.0, logk2_folds)
 
         # register the FULL systematic by projecting the fold axis out
         self.add_systematic(
@@ -2582,6 +2592,21 @@ class TensorWriter:
             *args,
         )
 
+    def _keep_empty_bin_variations(self, channel):
+        # Signed generator moments can vanish while their derivatives do
+        # not. Detector migrations are opt-in. Use the same policy for
+        # the ordinary templates and all leave-one-out replicas.
+        return (
+            not self.sparse
+            and self.systematic_type == "normal"
+            and (
+                self.allow_empty_bin_migrations
+                or (
+                    self.channels[channel]["masked"] and self.allow_negative_expectation
+                )
+            )
+        )
+
     def book_logk(
         self,
         dict_logk,
@@ -2601,9 +2626,9 @@ class TensorWriter:
             dict_logk[channel][process][syst_name] = values
             return
 
-        norm = self.dict_norm[channel][process]
-        # ensure that systematic tensor is sparse where normalization matrix is sparse
-        logk = np.where(np.equal(norm, 0.0), 0.0, logk)
+        if not self._keep_empty_bin_variations(channel):
+            norm = self.dict_norm[channel][process]
+            logk = np.where(np.equal(norm, 0.0), 0.0, logk)
         if self.sparse:
             indices = np.transpose(np.nonzero(logk))
             dict_logk_indices[channel][process][syst_name] = indices
