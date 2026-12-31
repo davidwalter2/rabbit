@@ -2,6 +2,7 @@
 
 import inspect
 import itertools
+import json
 
 import hist
 import matplotlib.pyplot as plt
@@ -12,6 +13,7 @@ import scipy.stats
 from matplotlib import colormaps
 from matplotlib.lines import Line2D
 from matplotlib.patches import Polygon
+from matplotlib.ticker import NullLocator
 
 import rabbit.io_tools
 from rabbit import parsing
@@ -36,6 +38,17 @@ def make_parser():
         "--diff",
         action="store_true",
         help="Plot difference in lower panel instead of ratio",
+    )
+    parser.add_argument(
+        "--diffIfZeroReference", action="store_true",
+        help="Show differences for selections whose reference is zero in every bin.",
+    )
+    parser.add_argument(
+        "--autoLowerRange",
+        dest="rrange",
+        action="store_const",
+        const=None,
+        help="Fit each lower-panel y range to its data points, uncertainties and curves.",
     )
     parser.add_argument(
         "--dataHist",
@@ -125,9 +138,12 @@ def make_parser():
         help="Name for nominal prediction in plot labeling",
     )
     parser.add_argument(
+        "--prefitLabel", help="Override the prefit legend label for unfolded spectra.",
+    )
+    parser.add_argument(
         "--ratioToData",
         action="store_true",
-        help="Make the ratio or diff w.r.t. prediction, (default is data)",
+        help="Show prediction / data (or prediction minus data with --diff).",
     )
     parser.add_argument(
         "--processGrouping", type=str, default=None, help="key for grouping processes"
@@ -247,6 +263,15 @@ def make_parser():
         "--unfoldedXsec", action="store_true", help="Plot unfolded cross sections"
     )
     parser.add_argument(
+        "--predictionJson",
+        metavar="FILE",
+        help="Overlay binned predictions on a 1D unfolded spectrum. JSON fields "
+        "are edges (null for final infinity), optional prefitLabel, and series. "
+        "Each series has a label and values keyed by the selection suffix "
+        "(e.g. absYVGen_0_ai_1, or an empty string without selections). "
+        "Supply values before bin-width normalization, null for missing bins.",
+    )
+    parser.add_argument(
         "--noPrefit",
         action="store_true",
         help="Don't plot prefit distribution",
@@ -255,6 +280,28 @@ def make_parser():
         "--noBinWidthNorm",
         action="store_true",
         help="Do not normalize bin yields by bin width",
+    )
+    parser.add_argument(
+        "--binLabels",
+        action="store_true",
+        help="Display one-dimensional bins at equal widths and label their intervals or categories. "
+        "Use with --noBinWidthNorm. Axis limits are in bin-slot coordinates.",
+    )
+    parser.add_argument(
+        "--openBinSummary",
+        metavar="UNIT",
+        nargs="?",
+        const="",
+        help="Plot finite bins on their physical axis and report the final open bin "
+        "below the plot. Supply its ordinate unit, e.g. pb for an integrated rate; "
+        "omit UNIT for a dimensionless observable.",
+    )
+    parser.add_argument(
+        "--symlogY",
+        metavar="LINTHRESH",
+        type=float,
+        help="Use a symmetric logarithmic upper y axis with a linear region from "
+        "−LINTHRESH to +LINTHRESH.",
     )
     parser.add_argument(
         "--upperPanelUncertaintyBand",
@@ -273,6 +320,83 @@ def make_parser():
         help="Use covariance information to plot the data uncertainty",
     )
     return parser
+
+
+def compare_to_unfolded(model, unfolded, diff, binwidth, *, unfolded_error):
+    """Compare to unfolded data, varying either the data or the model at a time."""
+    comparison = model.copy()
+    m, u = model.values(), unfolded.values()
+    if diff:
+        comparison.values()[...] = (m - u) / binwidth
+        derivative = 1.0 / binwidth
+    else:
+        # Signed cross sections and arbitrarily small nonzero rates are valid.
+        inverse = np.divide(1.0, u, out=np.full_like(u, np.nan), where=u != 0)
+        comparison.values()[...] = m * inverse
+        derivative = -comparison.values() * inverse if unfolded_error else inverse
+    variance = unfolded.variances() if unfolded_error else model.variances()
+    comparison.variances()[...] = derivative**2 * variance
+    return comparison
+
+
+def load_predictions(filename, template, selection_key, prefit_label):
+    """Read independent central values in the original unfolded binning."""
+    with open(filename, encoding="utf-8") as stream:
+        payload = json.load(stream)
+    edges = list(payload["edges"])
+    if edges and edges[-1] is None:
+        edges[-1] = np.inf
+    if not np.array_equal(edges, template.axes[0].edges):
+        raise ValueError(f"{filename}: prediction edges differ from the unfolded axis")
+
+    predictions = []
+    styles = [("#0072B2", "-"), ("#D55E00", "--"), ("#009E73", "-.")]
+    for i, item in enumerate(payload["series"]):
+        label = item["label"]
+        if selection_key not in item["values"]:
+            continue
+        values = np.asarray(item["values"][selection_key], dtype=float)
+        if values.shape != template.values().shape or np.isinf(values).any():
+            raise ValueError(f"{filename}: invalid values for {label}, {selection_key}")
+        if not np.isfinite(values).any():
+            continue
+        model = template.copy()
+        model.reset()
+        model.values()[:] = values
+        color, line = styles[i % len(styles)]
+        style = dict(color=item.get("color", color), linestyle=item.get("linestyle", line))
+        predictions.append((label, model, style))
+    return payload.get("prefitLabel", prefit_label), predictions
+
+
+def bin_labels(axis):
+    if not axis.traits.continuous:
+        return [str(value) for value in axis]
+    labels = []
+    for lo, hi in zip(axis.edges[:-1], axis.edges[1:]):
+        if np.isneginf(lo):
+            labels.append("−∞–∞" if np.isposinf(hi) else f"<{hi:g}")
+        elif np.isposinf(hi):
+            labels.append(f"≥{lo:g}")
+        else:
+            labels.append(f"{lo:g}–{hi:g}")
+    return labels
+
+
+def hist_in_bin_slots(h, source_axis):
+    """Change only the drawing coordinates, preserving the histogram storage and flow."""
+    if h is None:
+        return None
+    if len(h.axes) != 1 or h.axes[0] != source_axis:
+        raise ValueError("All histograms must have the same axis for --binLabels")
+    axis = hist.axis.Regular(
+        source_axis.size, 0, source_axis.size,
+        name=source_axis.name, label=source_axis.label,
+        underflow=source_axis.traits.underflow, overflow=source_axis.traits.overflow,
+    )
+    result = hist.Hist(axis, storage=h.storage_type())
+    result.view(flow=True)[...] = h.view(flow=True)
+    return result
 
 
 def make_plot(
@@ -304,10 +428,22 @@ def make_plot(
     binwnorm=1.0,
     counts=True,
     dataCovariance=False,
+    panel_axis=None,
+    selection_key="",
 ):
+    """Draw a histogram, optionally into a caller-owned single-panel figure.
+
+    With panel_axis the caller controls axis decoration, legends, and export.
+    """
     ratio = not args.noLowerPanel and h_data is not None
     diff = not args.noLowerPanel and args.diff and h_data is not None
     data = not args.noData and h_data is not None
+    symlog = getattr(args, "symlogY", None)
+    if symlog is not None:
+        if args.logy:
+            raise ValueError("Choose either --logy or --symlogY")
+        if not np.isfinite(symlog) or symlog <= 0:
+            raise ValueError("--symlogY requires a positive finite linear threshold")
 
     axes_names = [a.name for a in axes]
     if len(axes_names) == 0:
@@ -316,6 +452,8 @@ def make_plot(
 
     if args.density:
         ylabel = "Density"
+    elif getattr(args, "binLabels", False):
+        ylabel = r"$\sigma$ [pb / bin]" if args.unfoldedXsec else "Events / bin"
     elif any(x.startswith("pt") or x.startswith("mll") for x in axes_names):
         # in case of variable bin width normalize to unit
         ylabel = (
@@ -367,7 +505,21 @@ def make_plot(
     else:
         histtype_mc = "fill"
 
-    if len(h_inclusive.axes) > 1:
+    ticks = None
+    if getattr(args, "binLabels", False):
+        if len(axes) != 1 or not args.noBinWidthNorm:
+            raise ValueError("--binLabels requires a one-dimensional plot and --noBinWidthNorm")
+        source_axis = h_inclusive.axes[0]
+        ticks = bin_labels(source_axis)
+        h_data = hist_in_bin_slots(h_data, source_axis)
+        h_data_stat = hist_in_bin_slots(h_data_stat, source_axis)
+        h_inclusive = hist_in_bin_slots(h_inclusive, source_axis)
+        h_stack = [hist_in_bin_slots(h, source_axis) for h in h_stack]
+        if hup is not None:
+            hup = [hist_in_bin_slots(h, source_axis) for h in hup]
+        if hdown is not None:
+            hdown = [hist_in_bin_slots(h, source_axis) for h in hdown]
+    elif len(h_inclusive.axes) > 1:
         if args.invertAxes:
             logger.info("invert eta order")
             axes_names = axes_names[::-1]
@@ -410,6 +562,81 @@ def make_plot(
         h_stack = [hh.scaleHist(h, scale) for h in h_stack]
         h_inclusive = hh.scaleHist(h_inclusive, scale)
 
+    pred_label = "Prefit model" if args.unfoldedXsec else args.predName
+    predictions = []
+    if getattr(args, "predictionJson", None):
+        if (not args.unfoldedXsec or len(axes) != 1 or ticks is not None
+                or args.density or args.normToData):
+            raise ValueError("--predictionJson expects a 1D unfolded spectrum on its original axis")
+        pred_label, predictions = load_predictions(
+            args.predictionJson, h_inclusive, selection_key, pred_label
+        )
+    if args.unfoldedXsec and getattr(args, "prefitLabel", None):
+        pred_label = args.prefitLabel
+    prefit_reference = args.unfoldedXsec and not args.ratioToData and (
+        getattr(args, "predictionJson", None) or getattr(args, "prefitLabel", None)
+        or getattr(args, "diffIfZeroReference", False)
+    )
+    if ratio and getattr(args, "diffIfZeroReference", False):
+        reference_hist = h_data if args.ratioToData else h_inclusive
+        diff = diff or np.all(reference_hist.values() == 0)
+
+    open_summary = None
+    tail_unit = getattr(args, "openBinSummary", None)
+    if tail_unit is not None:
+        if len(axes) != 1 or getattr(args, "binLabels", False):
+            raise ValueError("--openBinSummary needs a one-dimensional physical axis")
+        axis = h_inclusive.axes[0]
+        if np.isposinf(axis.edges[-1]):
+            if axis.size < 2 or not np.all(np.isfinite(axis.edges[:-1])):
+                raise ValueError("--openBinSummary needs at least one finite bin before the open bin")
+            if args.density:
+                raise ValueError("Use bin-width normalization with --openBinSummary; "
+                                 "--density would renormalize the finite interval")
+            unit = f" {tail_unit}" if tail_unit else ""
+            model = h_inclusive.values()[-1]
+            open_summary = f"Final bin [{axis.edges[-2]:g}, ∞)     {pred_label}  {model:.3g}{unit}"
+            if data:
+                observed = h_data.values()[-1]
+                observed_std = np.sqrt(h_data.variances()[-1])
+                open_summary += f"     {args.dataName}  {observed:.3g} ± {observed_std:.2g}{unit}"
+                if ratio and (prefit_reference or (args.unfoldedXsec and args.ratioToData)):
+                    # The open bin uses its fitted integral even for a differential main panel.
+                    if args.ratioToData:
+                        comparison = compare_to_unfolded(h_inclusive, h_data, diff, 1.0, unfolded_error=True)
+                        left = pred_label if predictions or getattr(args, "prefitLabel", None) else args.predName
+                        right = args.dataName
+                    else:
+                        comparison = compare_to_unfolded(h_data, h_inclusive, diff, 1.0, unfolded_error=False)
+                        left, right = args.dataName, pred_label
+                    value = comparison.values()[-1]
+                    error = np.sqrt(comparison.variances()[-1])
+                    label = f"{left} {'−' if diff else '/'} {right}"
+                    result = f"{value:.3g} ± {error:.2g}{unit if diff else ''}" if np.isfinite(value) else "undefined"
+                    open_summary += f"\n{label}  {result}"
+            tails = [
+                f"{label}  {h.values()[-1]:.3g}{unit}"
+                for label, h, _ in predictions if np.isfinite(h.values()[-1])
+            ]
+            if tails:
+                open_summary += "\n" + "     ".join(tails)
+
+            def finite_bins(h):
+                return None if h is None else h[:axis.size - 1]
+
+            h_inclusive = finite_bins(h_inclusive)
+            h_data = finite_bins(h_data)
+            h_data_stat = finite_bins(h_data_stat)
+            h_stack = [finite_bins(h) for h in h_stack]
+            predictions = [
+                (label, finite_bins(h), style)
+                for label, h, style in predictions if np.isfinite(h.values()[:-1]).any()
+            ]
+            if hup is not None:
+                hup = [finite_bins(h) for h in hup]
+            if hdown is not None:
+                hdown = [finite_bins(h) for h in hdown]
+
     xlabel = plot_tools.get_axis_label(config, axes_names, args.xlabel)
 
     # plot prediction first, the data on top
@@ -419,7 +646,6 @@ def make_plot(
     hatchstyle_pred = None
     facecolor_pred = "silver"
     facecolor_alpha_pred = 0.5
-    pred_label = "Prefit model" if args.unfoldedXsec else args.predName
 
     # for uncertaity bands
     edges = h_inclusive.axes[0].edges
@@ -431,15 +657,22 @@ def make_plot(
             f"Did not find uncertainties in {fittype} hist. Make sure you run rabbit_fit with --computeHistErrors!"
         )
 
-    if ratio or diff:
+    if panel_axis is not None:
+        if ratio or diff:
+            raise ValueError("A caller-owned axis requires --noLowerPanel")
+        ax1 = panel_axis
+    elif ratio or diff:
         if args.ratioToData:
-            rlabel = r"Pred\ "
+            rlabel = args.predName.replace(" ", r"\ ")
             if diff:
                 rlabel += r"\,-\,"
             else:
                 rlabel += r"\,/\,"
 
-            rlabel = f"${rlabel} {args.dataName}$"
+            data_label = args.dataName.replace(" ", r"\ ")
+            rlabel = f"${rlabel} {data_label}$"
+        elif prefit_reference:
+            rlabel = ("Value − " if diff else "Ratio to ") + pred_label
         elif args.noData:
             rlabel = ("Diff." if diff else "Ratio") + " to nominal"
         else:
@@ -457,7 +690,7 @@ def make_plot(
             ylabel,
             args.ylim,
             rlabel,
-            args.rrange,
+            args.rrange if args.rrange is not None else [0.9, 1.1],
             xlim=args.axlim,
             width_scale=(
                 args.customFigureWidth
@@ -473,6 +706,9 @@ def make_plot(
         fig, ax1 = plot_tools.figure(
             h_inclusive, xlabel, ylabel, args.ylim, logy=args.logy
         )
+
+    if symlog is not None:
+        ax1.set_yscale("symlog", linthresh=symlog)
 
     for (
         h,
@@ -757,7 +993,15 @@ def make_plot(
             )
             extra_labels_upper.append(pred_label)
 
-    if args.ylim is None and binwnorm is None:
+    for label, prediction, style in predictions:
+        ax1.stairs(prediction.values() / binwidth, edges, baseline=None,
+                   label=label, zorder=0.5, linewidth=2, **style)
+
+    if symlog is not None and args.ylim is None:
+        # Matplotlib applies the margin after the nonlinear transform and includes error bars.
+        ax1.autoscale(enable=True, axis="y")
+        ax1.margins(y=0.1)
+    elif args.ylim is None and binwnorm is None:
         max_y = np.max(h_inclusive.values() + h_inclusive.variances() ** 0.5)
         min_y = np.min(h_inclusive.values() - h_inclusive.variances() ** 0.5)
 
@@ -765,6 +1009,9 @@ def make_plot(
             max_y = max(max_y, np.max(h_data.values() + h_data.variances() ** 0.5))
             min_y = min(min_y, np.min(h_data.values() - h_data.variances() ** 0.5))
 
+        for _, prediction, _ in predictions:
+            max_y = max(max_y, np.nanmax(prediction.values()))
+            min_y = min(min_y, np.nanmin(prediction.values()))
         range_y = max_y - min_y
 
         ax1.set_ylim(min_y - range_y * 0.1, max_y + range_y * 0.1)
@@ -775,8 +1022,13 @@ def make_plot(
         if h_data is not None:
             max_y = max(max_y, np.max(h_data.values() + h_data.variances() ** 0.5))
         min_y = args.ylim[0]
-        range_y = max_y - min_y
-        ax1.set_ylim(min_y, max_y + range_y * 0.1)
+        if symlog is not None:
+            transform = ax1.yaxis.get_transform()
+            lo, hi = transform.transform([min_y, max_y])
+            max_y = transform.inverted().transform(hi + 0.1 * (hi - lo))
+        else:
+            max_y += 0.1 * (max_y - min_y)
+        ax1.set_ylim(min_y, max_y)
 
     if len(axes_names) > 1 and args.binSeparationLines is not None:
         # plot dashed vertical lines to sepate makro bins
@@ -845,13 +1097,28 @@ def make_plot(
             r_stat = lambda x, y: hh.divideHists(x, y, cutoff=cutoff, rel_unc=True)
 
         h_den = h_data if args.ratioToData else h_inclusive
+        model_to_unfolded = args.unfoldedXsec and args.ratioToData
+        if model_to_unfolded or prefit_reference:
+            # Preserve signed bins and missing predictions. Each numerator
+            # carries only its own uncertainty against a fixed reference.
+            r_pred = lambda numerator, reference: compare_to_unfolded(
+                numerator, reference, diff, binwidth, unfolded_error=False
+            )
+            if not model_to_unfolded:
+                r_data = r_stat = r_pred
 
         if not dataCovariance:
             ax2.axhline(0 if diff else 1, linestyle="--", color="black")
 
         # prediction
+        comparison_pred = r_pred(h_inclusive, h_den)
+        for _, prediction, style in predictions:
+            comparison = r_pred(prediction, h_den)
+            if np.isfinite(comparison.values()).any():
+                ax2.stairs(comparison.values(), edges, baseline=None,
+                           zorder=0.5, linewidth=2, **style)
         hep.histplot(
-            r_pred(h_inclusive, h_den),
+            comparison_pred,
             histtype="step",
             color="black",
             yerr=False,
@@ -861,12 +1128,23 @@ def make_plot(
         )
 
         if data:
-            h2 = r_data(h_data, h_den)
+            if model_to_unfolded:
+                h2 = compare_to_unfolded(
+                    h_inclusive, h_data, diff, binwidth, unfolded_error=True
+                )
+            else:
+                h2 = r_data(h_data, h_den)
             if dataCovariance:
-                den_data = 1 if diff else h_den.values() / binwidth
+                if model_to_unfolded:
+                    data_band_center = h2.values()
+                    data_band_width = np.sqrt(h2.variances())
+                else:
+                    den_data = 1 if diff else h_den.values() / binwidth
+                    data_band_center = nom_data / den_data
+                    data_band_width = std_data / den_data
 
                 hep.histplot(
-                    r_pred(h_data, h_den),
+                    h2 if model_to_unfolded else r_pred(h_data, h_den),
                     histtype="step",
                     color=linecolor_data,
                     yerr=False,
@@ -878,14 +1156,8 @@ def make_plot(
 
                 ax2.fill_between(
                     edges,
-                    np.append(
-                        (nom_data + std_data) / den_data,
-                        ((nom_data + std_data) / den_data)[-1],
-                    ),
-                    np.append(
-                        (nom_data - std_data) / den_data,
-                        ((nom_data - std_data) / den_data)[-1],
-                    ),
+                    np.r_[data_band_center + data_band_width, (data_band_center + data_band_width)[-1]],
+                    np.r_[data_band_center - data_band_width, (data_band_center - data_band_width)[-1]],
                     step="post",
                     facecolor=facecolor_data,
                     alpha=facecolor_alpha_data,
@@ -907,7 +1179,12 @@ def make_plot(
                     flow="none",
                 )
                 if h_data_stat is not None:
-                    h2_stat = r_stat(h_data_stat, h_den)
+                    if model_to_unfolded:
+                        h2_stat = compare_to_unfolded(
+                            h_inclusive, h_data_stat, diff, binwidth, unfolded_error=True
+                        )
+                    else:
+                        h2_stat = r_stat(h_data_stat, h_den)
                     hep.histplot(
                         h2_stat,
                         histtype="errorbar",
@@ -921,9 +1198,13 @@ def make_plot(
                     )
 
         if not args.noUncertainty:
-            nom = h_inclusive.values() / binwidth
-            std = np.sqrt(h_inclusive.variances()) / binwidth
-            den = 1 if diff else h_den.values() / binwidth
+            if model_to_unfolded:
+                band_center = comparison_pred.values()
+                band_width = np.sqrt(comparison_pred.variances())
+            else:
+                den = 1 if diff else h_den.values() / binwidth
+                band_center = (h_inclusive.values() / binwidth) / den
+                band_width = (np.sqrt(h_inclusive.variances()) / binwidth) / den
 
             default_unc_label = (
                 "Normalized model unc." if is_normalized else f"{args.predName} unc."
@@ -934,8 +1215,8 @@ def make_plot(
 
             ax2.fill_between(
                 edges,
-                np.append((nom + std) / den, ((nom + std) / den)[-1]),
-                np.append((nom - std) / den, ((nom - std) / den)[-1]),
+                np.r_[band_center + band_width, (band_center + band_width)[-1]],
+                np.r_[band_center - band_width, (band_center - band_width)[-1]],
                 step="post",
                 facecolor=facecolor_pred,
                 alpha=facecolor_alpha_pred,
@@ -965,21 +1246,17 @@ def make_plot(
             for i, (hu, hd) in enumerate(zip(hup, hdown)):
 
                 if scaleVariation[i] != 1:
-                    hdiff = hh.addHists(hu, h_den, scale2=-1)
+                    central = h_inclusive if model_to_unfolded else h_den
+                    hdiff = hh.addHists(hu, central, scale2=-1)
                     hdiff = hh.scaleHist(hdiff, scaleVariation[i])
-                    hu = hh.addHists(hdiff, h_den)
+                    hu = hh.addHists(hdiff, central)
 
                     if not varOneSided[i]:
-                        hdiff = hh.addHists(hd, h_den, scale2=-1)
+                        hdiff = hh.addHists(hd, central, scale2=-1)
                         hdiff = hh.scaleHist(hdiff, scaleVariation[i])
-                        hd = hh.addHists(hdiff, h_den)
+                        hd = hh.addHists(hdiff, central)
 
-                if diff:
-                    op = lambda h, hI=h_den: hh.addHists(h, hI, scale2=-1)
-                else:
-                    op = lambda h, hI=h_den: hh.divideHists(
-                        h, hI, cutoff=cutoff, rel_unc=True
-                    )
+                op = lambda h: r_pred(h, h_den)
 
                 if varOneSided[i]:
                     hvars = op(hu)
@@ -1094,6 +1371,9 @@ def make_plot(
                     )
                     extra_labels.append(varLabels[i])
 
+    if panel_axis is not None:
+        return
+
     scale = max(1, np.divide(*ax1.get_figure().get_size_inches()) * 0.3)
 
     text_pieces = []
@@ -1134,11 +1414,22 @@ def make_plot(
             )
 
     if ratio or diff:
+        if args.rrange is None:
+            # dataLim already includes the errorbar and filled-band collections.
+            ax2.update_datalim([(0, 0 if diff else 1)], updatex=False)
+            ax2.autoscale(enable=True, axis="y")
         plot_tools.fix_axes(
-            ax1, ax2, fig, yscale=args.yscale, noSci=args.noSciy, logy=args.logy
+            ax1, ax2, fig, yscale=args.yscale, noSci=args.noSciy, logy=args.logy or symlog is not None
         )
     else:
-        plot_tools.fix_axes(ax1, yscale=args.yscale, logy=args.logy)
+        plot_tools.fix_axes(ax1, yscale=args.yscale, logy=args.logy or symlog is not None)
+
+    if ticks is not None:
+        tick_ax = ax2 if ratio or diff else ax1
+        xlim = tick_ax.get_xlim()
+        tick_ax.set_xticks(edges[:-1] + 0.5, labels=ticks)
+        tick_ax.set_xlim(xlim)
+        tick_ax.xaxis.set_minor_locator(NullLocator())
 
     plot_tools.add_decor(
         ax1,
@@ -1152,7 +1443,7 @@ def make_plot(
     )
 
     if len(h_stack) < 10:
-        plot_tools.addLegend(
+        legend = plot_tools.addLegend(
             ax1,
             ncols=args.legCols,
             loc=args.legPos,
@@ -1168,6 +1459,12 @@ def make_plot(
             extra_text_loc=None if args.extraTextLoc is None else args.extraTextLoc[:2],
             padding_loc=args.legPadding,
         )
+        if predictions and args.ylim is None and args.legPos.startswith("upper"):
+            # Reserve room for extra legend rows even on a nonlinear axis.
+            bounds = legend.get_window_extent().transformed(ax1.transAxes.inverted())
+            transform = ax1.yaxis.get_transform()
+            lo, hi = transform.transform(ax1.get_ylim())
+            ax1.set_ylim(top=transform.inverted().transform(lo + (hi - lo) / max(bounds.y0, 0.5)))
 
     if ratio or diff:
         plot_tools.addLegend(
@@ -1184,6 +1481,14 @@ def make_plot(
             ),
             padding_loc=args.lowerLegPadding,
         )
+
+    if open_summary is not None:
+        # Anchor the summary below the native numeric ticks and xlabel at any font size.
+        fig.canvas.draw()
+        bottom_axis = ax2 if ratio or diff else ax1
+        bbox = bottom_axis.get_tightbbox(fig.canvas.get_renderer()).transformed(fig.transFigure.inverted())
+        fig.text(ax1.get_position().x0, bbox.y0 - 0.012, open_summary,
+                 va="top", fontsize=0.85 * plot_tools.get_textsize(ax1, args.legSize))
 
     to_join = [fittype, args.postfix, *axes_names, suffix]
     outfile = "_".join(filter(lambda x: x, to_join))
@@ -1427,7 +1732,7 @@ def make_plots(
                 elif nparams == 1:
                     selection.append(sel(idxs_centers[n]))
 
-            suffix = f"{channel}_" + "_".join(
+            selection_key = "_".join(
                 [
                     f"{a}_{str(i).replace('.','p').replace('-','m')}"
                     for a, i in idxs.items()
@@ -1446,7 +1751,8 @@ def make_plots(
                 labels=labels,
                 colors=colors,
                 args=args,
-                suffix=suffix,
+                suffix=f"{channel}_{selection_key}",
+                selection_key=selection_key,
                 hup=hup,
                 hdown=hdown,
                 h_data_stat=h_data_stat,
