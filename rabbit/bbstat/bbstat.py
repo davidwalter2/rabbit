@@ -1086,17 +1086,29 @@ class BinByBinStat:
             betamask = self.betamask[: nexp.shape[0]]
             if self.binByBinStatMode == "full":
                 if self.indata.betavar is not None and full:
-                    # apply beta variations as normal scaling
-                    n0 = self.indata.norm
+                    # apply beta variations as normal scaling, they only exist for the
+                    # masked bins and for some of the processes
+                    nbins = self.indata.nbins
+                    procs = self.indata.betavar_procs
+                    n0 = tf.gather(self.indata.norm[nbins:], procs, axis=1)
                     sbeta = tf.math.sqrt(self.kstat[: self.indata.nbins])
                     dbeta = sbeta * (betasel[: self.indata.nbins] - 1)
                     dbeta = tf.where(
                         betamask[: self.indata.nbins], tf.zeros_like(dbeta), dbeta
                     )
-                    var = tf.einsum("ijk,jk->ik", self.indata.betavar, dbeta)
+                    var = tf.einsum(
+                        "ijk,jk->ik",
+                        self.indata.betavar,
+                        tf.gather(dbeta, procs, axis=1),
+                    )
                     safe_n0 = tf.where(n0 > 0, n0, 1.0)
-                    ratio = var / safe_n0
-                    norm = tf.where(n0 > 0, norm * (1 + ratio), norm)
+                    ratio = tf.where(n0 > 0, var / safe_n0, tf.zeros_like(var))
+                    # back to all processes, 0 for those without variations
+                    proc_map = tf.one_hot(
+                        procs, self.indata.nproc, dtype=self.indata.dtype
+                    )
+                    ratio = tf.linalg.matmul(ratio, proc_map)
+                    norm = tf.concat([norm[:nbins], norm[nbins:] * (1 + ratio)], axis=0)
 
                 norm = tf.where(betamask, norm, betasel * norm)
                 nexp = tf.reduce_sum(norm, -1)

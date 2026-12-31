@@ -11,6 +11,7 @@ reco bins.
 
 import os
 
+import h5py
 import hist
 import numpy as np
 import pytest
@@ -253,3 +254,72 @@ def test_source_bin_count_mismatch_raises():
     h.values()[...] = 1.0
     with pytest.raises(RuntimeError, match="source bins"):
         writer.add_beta_variations(h, "sig", source_channel="reco", dest_channel="gen")
+
+
+def test_only_masked_bins_and_affected_processes_are_stored(tmp_path):
+    """Two source and two masked channels, variations for one of three processes:
+    the compact tensor gives the same yields and covariance as the full
+    [nbinsfull, nbins, nproc] one of older files."""
+    axr = hist.axis.Regular(3, 0, 3, name="reco")
+    axf = hist.axis.Regular(2, 0, 2, name="fail")
+    axg = hist.axis.Regular(3, 0, 3, name="gen")
+    axo = hist.axis.Regular(1, 0, 1, name="other")
+    n_gi = WEIGHT * CELLS
+    n_gf = WEIGHT * np.array([[50.0, 10.0], [20.0, 30.0], [5.0, 60.0]])
+    n_i, n_f = n_gi.sum(axis=0), n_gf.sum(axis=0)
+    n_gen = n_gi.sum(axis=1) + n_gf.sum(axis=1) + WEIGHT * MISS
+
+    writer = tensorwriter.TensorWriter()
+    writer.add_channel([axr], "reco")
+    writer.add_channel([axo], "other", masked=True)
+    writer.add_channel([axg], "gen", masked=True)
+    writer.add_channel([axf], "fail")
+    for name in ["abkg", "zbkg"]:
+        writer.add_process(_hist(axr, BKG, BKG), name, "reco")
+        writer.add_process(_hist(axf, BKG[:2], BKG[:2]), name, "fail")
+    writer.add_process(_hist(axr, n_i, WEIGHT * n_i), "sig", "reco", signal=True)
+    writer.add_process(_hist(axf, n_f, WEIGHT * n_f), "sig", "fail", signal=True)
+    writer.add_process(_hist(axg, n_gen, WEIGHT * n_gen), "sig", "gen", signal=True)
+    writer.add_process(_hist(axo, [10.0], [1.0]), "abkg", "other")
+    writer.add_data(_hist(axr, n_i + 2 * BKG, n_i + 2 * BKG), "reco")
+    writer.add_data(_hist(axf, n_f + 2 * BKG[:2], n_f + 2 * BKG[:2]), "fail")
+    for ax, n, source in [(axr, n_gi, "reco"), (axf, n_gf, "fail")]:
+        h = hist.Hist(axg, ax)
+        h.values()[...] = n * np.sqrt(WEIGHT / n.sum(axis=0))[None, :]
+        writer.add_beta_variations(
+            h, "sig", source_channel=source, dest_channel="gen", subtract_variance=True
+        )
+    writer.write(outfolder=str(tmp_path), outfilename="compact")
+    filename = str(tmp_path / "compact.hdf5")
+
+    indata = inputdata.FitInputData(filename)
+    assert indata.betavar.shape == (indata.nbinsmasked, indata.nbins, 1)
+    assert [indata.procs[i] for i in indata.betavar_procs] == [b"sig"]
+
+    exp, cov = _prefit_mcstat_cov(filename, binByBinStatType="gamma")
+    offsets, start = {}, 0
+    for name, info in indata.channel_info.items():
+        nb = int(np.prod([len(a) for a in info["axes"]]))
+        offsets[name] = slice(start, start + nb)
+        start += nb
+    gen = offsets["gen"]
+    np.testing.assert_allclose(exp[gen], n_gen)
+    np.testing.assert_allclose(np.diag(cov)[gen], WEIGHT * n_gen, rtol=1e-10)
+    for source, n in [("reco", n_gi), ("fail", n_gf)]:
+        np.testing.assert_allclose(cov[gen, offsets[source]], WEIGHT * n, rtol=1e-10)
+    np.testing.assert_allclose(cov[gen, offsets["other"]], 0.0, atol=1e-9)
+
+    # the same card in the layout of older files
+    old = str(tmp_path / "old.hdf5")
+    full = np.zeros((indata.nbinsfull, indata.nbins, indata.nproc))
+    full[indata.nbins :, :, indata.betavar_procs] = indata.betavar.numpy()
+    with h5py.File(filename) as fin, h5py.File(old, "w") as fout:
+        for key in fin:
+            if not key.startswith("hbetavariations"):
+                fin.copy(key, fout)
+        for key, value in fin.attrs.items():
+            fout.attrs[key] = value
+        fout.create_dataset("hbetavariations", data=full)
+    exp_old, cov_old = _prefit_mcstat_cov(old, binByBinStatType="gamma")
+    np.testing.assert_allclose(exp_old, exp, rtol=1e-12)
+    np.testing.assert_allclose(cov_old, cov, rtol=1e-12, atol=1e-9)

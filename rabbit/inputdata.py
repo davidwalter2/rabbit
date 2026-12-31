@@ -112,9 +112,18 @@ class FitInputData:
                 self.norm = maketensor(f["hnorm"])
                 self.logk = maketensor(f["hlogk"])
             if "hbetavariations" in f.keys():
+                # [masked bins, unmasked bins, processes with beta variations]
                 self.betavar = maketensor(f["hbetavariations"])
+                if "hbetavariationsprocs" in f.keys():
+                    self.betavar_procs = f["hbetavariationsprocs"][...]
+                else:
+                    # older files have the full [nbinsfull, nbins, nproc] tensor,
+                    # which is zero for the unmasked bins
+                    self.betavar = self.betavar[self.data_obs.shape[-1] :]
+                    self.betavar_procs = np.arange(self.norm.shape[-1])
             else:
                 self.betavar = None
+                self.betavar_procs = None
 
             # infer some metadata from loaded information
             self.dtype = self.data_obs.dtype

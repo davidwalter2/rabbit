@@ -3024,7 +3024,22 @@ class TensorWriter:
                 logk = np.zeros([nbinsfull, nproc, 2, nsyst], self.dtype)
 
             if self.has_beta_variations:
-                beta_variations = np.zeros([nbinsfull, nbins, nproc], self.dtype)
+                # only the masked bins (at the end of the bin axis) and the
+                # processes with variations are stored, the full
+                # [nbinsfull, nbins, nproc] tensor would be mostly zeros and
+                # does not fit in memory for large tensors
+                beta_procs = [
+                    iproc
+                    for iproc, proc in enumerate(procs)
+                    if any(
+                        proc in source
+                        for dest in self.dict_beta_variations.values()
+                        for source in dest.values()
+                    )
+                ]
+                beta_variations = np.zeros(
+                    [nbinsfull - nbins, nbins, len(beta_procs)], self.dtype
+                )
 
             # Split-logk fold tensor: built only when at least one systematic was
             # added with a fold_axis. Same trailing shape as the full `logk`
@@ -3142,7 +3157,9 @@ class TensorWriter:
 
                         beta_vars = source_channel_dict[proc]
                         beta_variations[
-                            ibin : ibin + nbinschan, ibin_start:ibin_end, iproc
+                            ibin - nbins : ibin - nbins + nbinschan,
+                            ibin_start:ibin_end,
+                            beta_procs.index(iproc),
                         ] = beta_vars
 
                 ibin += nbinschan
@@ -3355,6 +3372,9 @@ class TensorWriter:
             if self.has_beta_variations:
                 nbytes += h5pyutils_write.writeFlatInChunks(
                     beta_variations, f, "hbetavariations", maxChunkBytes=self.chunkSize
+                )
+                f.create_dataset(
+                    "hbetavariationsprocs", data=np.array(beta_procs, dtype="int64")
                 )
                 beta_variations = None
 

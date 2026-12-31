@@ -236,6 +236,7 @@ class ShardIndataView:
         # einsum("ijk,jk->ik")), hence genuinely unshardable -- _build_shards
         # refuses the non-None case rather than slicing it wrongly.
         self.betavar = indata.betavar
+        self.betavar_procs = indata.betavar_procs
 
 
 class ShardParamModel:
